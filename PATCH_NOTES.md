@@ -1,5 +1,17 @@
 # NYX External — Patch Notes
 
+## v49 — Full UI overhaul (palette theme system)
+- Feat: 8-theme system (Midnight, Incognito, Neon, Light, Vape, Nyx, Cherry, Ocean)
+- Feat: NyxToggle — animated capsule toggle replacing all checkboxes
+- Feat: NyxSlider — thin accent slider replacing all SliderFloat/SliderInt calls
+- Feat: NyxSection — section headers with separator lines
+- Feat: NyxKeyPicker — click-to-bind key picker for aimbot/hitbox/menu keys
+- Feat: NyxButton — full-width styled button for config tab
+- Feat: Status strip — always-visible top-right HUD showing attach/aim/hitbox/hitfix state
+- Feat: FOV circle — optional accent-colored circle drawn at crosshair
+- Feat: Custom accent color picker in CONFIG tab with per-theme reset
+- Feat: Opacity and scale sliders in CONFIG tab
+
 ## v48 — Aimassist / Shake / Hitbox / Hitfix fixes + IncognitoX UI
 - Fix: aimassist smoothing is now frame-rate independent (dt-based lerp)
 - Fix: shake now applies oscillator offset to aim point, not to mouse delta

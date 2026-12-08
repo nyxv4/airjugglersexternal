@@ -68,7 +68,7 @@ void config::Load(const char* path)
     g_cfg.aimbotHuman = get("aimbot_human", "0") == "1";
     g_cfg.triggerAssist = get("trigger_assist", "0") == "1";
     g_cfg.triggerWall = get("trigger_wall", "0") == "1";
-    g_cfg.aimbotFovColor = clampi(toInt(get("aimbot_fovcolor", "0"), 0), 0, 1);
+    g_cfg.aimbotFovColor = clampi(toInt(get("aimbot_fovcolor", "0"), 0), 0, 2);
     g_cfg.aimbotSmoothX = toFloat(get("aimbot_smooth_x", get("aimbot_smooth", "0.12").c_str()), 0.12f);
     g_cfg.aimbotSmoothY = toFloat(get("aimbot_smooth_y", get("aimbot_smooth", "0.12").c_str()), 0.12f);
     if (g_cfg.aimbotSmoothX < 0.f) g_cfg.aimbotSmoothX = 0.f;
@@ -116,7 +116,11 @@ void config::Load(const char* path)
     if (g_cfg.reachStuds > 12.f) g_cfg.reachStuds = 12.f;
     g_cfg.streamproof = get("streamproof", "1") == "1";
     g_cfg.menuKey = toInt(get("menu_key", "161"), 161);
-    g_cfg.uiTheme = clampi(toInt(get("ui_theme", "6"), 6), 0, 6);
+    g_cfg.uiTheme = clampi(toInt(get("ui_theme", "5"), 5), 0, 7);
+    g_cfg.uiAnimations = get("ui_animations", "1") == "1";
+    g_cfg.uiOpacity = toFloat(get("ui_opacity", "0.97"), 0.97f);
+    if (g_cfg.uiOpacity < 0.4f) g_cfg.uiOpacity = 0.4f;
+    if (g_cfg.uiOpacity > 1.f) g_cfg.uiOpacity = 1.f;
     g_cfg.uiLayout = clampi(toInt(get("ui_layout", "1"), 1), 0, 1);
     g_cfg.uiScale = toFloat(get("ui_scale", "1"), 1.f);
     if (g_cfg.uiScale < 0.6f) g_cfg.uiScale = 0.6f;
@@ -209,6 +213,8 @@ void config::Save(const char* path)
     f << "streamproof=" << g_cfg.streamproof << "\n";
     f << "menu_key=" << g_cfg.menuKey << "\n";
     f << "ui_theme=" << g_cfg.uiTheme << "\n";
+    f << "ui_animations=" << g_cfg.uiAnimations << "\n";
+    f << "ui_opacity=" << g_cfg.uiOpacity << "\n";
     f << "ui_layout=" << g_cfg.uiLayout << "\n";
     f << "ui_scale=" << g_cfg.uiScale << "\n";
     f << "move_speed_on=" << g_cfg.moveSpeedOn << "\n";

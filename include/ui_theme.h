@@ -1,0 +1,254 @@
+#pragma once
+#include "imgui.h"
+#include <array>
+
+// ── Palette struct ────────────────────────────────────────────────────────
+struct NyxPalette {
+    ImVec4 bg;          // main window background
+    ImVec4 bg2;         // secondary / panel background
+    ImVec4 bg3;         // input / widget background
+    ImVec4 accent;      // primary accent (buttons, active toggles, sliders)
+    ImVec4 accentHov;   // accent hovered
+    ImVec4 accentAct;   // accent active / pressed
+    ImVec4 text;        // primary text
+    ImVec4 textDim;     // secondary / disabled text
+    ImVec4 border;      // window and separator border
+    ImVec4 green;       // positive / enabled indicator
+    ImVec4 red;         // negative / enemy / warning
+    ImVec4 yellow;      // caution
+    ImVec4 header;      // collapsible / tab header background
+    ImVec4 headerHov;
+};
+
+// ── Eight built-in palettes ───────────────────────────────────────────────
+inline NyxPalette NyxPalette_Midnight() {
+    return {
+        /*bg*/       {0.05f,0.05f,0.07f,1.f},
+        /*bg2*/      {0.08f,0.08f,0.11f,1.f},
+        /*bg3*/      {0.11f,0.11f,0.15f,1.f},
+        /*accent*/   {0.33f,0.40f,0.95f,1.f},
+        /*accentHov*/{0.40f,0.47f,1.00f,1.f},
+        /*accentAct*/{0.26f,0.33f,0.82f,1.f},
+        /*text*/     {0.93f,0.93f,0.95f,1.f},
+        /*textDim*/  {0.55f,0.55f,0.60f,1.f},
+        /*border*/   {0.14f,0.14f,0.19f,1.f},
+        /*green*/    {0.34f,0.95f,0.53f,1.f},
+        /*red*/      {0.93f,0.26f,0.27f,1.f},
+        /*yellow*/   {0.98f,0.78f,0.20f,1.f},
+        /*header*/   {0.09f,0.09f,0.13f,1.f},
+        /*headerHov*/{0.13f,0.13f,0.19f,1.f},
+    };
+}
+inline NyxPalette NyxPalette_Incognito() {
+    return {
+        {0.05f,0.05f,0.05f,1.f},
+        {0.09f,0.09f,0.09f,1.f},
+        {0.13f,0.13f,0.13f,1.f},
+        {0.34f,0.39f,0.95f,1.f},  // Discord blue
+        {0.28f,0.32f,0.76f,1.f},
+        {0.21f,0.25f,0.60f,1.f},
+        {0.95f,0.95f,0.95f,1.f},
+        {0.61f,0.61f,0.61f,1.f},
+        {0.17f,0.17f,0.17f,1.f},
+        {0.34f,0.95f,0.53f,1.f},
+        {0.93f,0.26f,0.27f,1.f},
+        {0.98f,0.78f,0.20f,1.f},
+        {0.11f,0.11f,0.11f,1.f},
+        {0.15f,0.15f,0.15f,1.f},
+    };
+}
+inline NyxPalette NyxPalette_Neon() {
+    return {
+        {0.03f,0.03f,0.06f,1.f},
+        {0.06f,0.04f,0.10f,1.f},
+        {0.09f,0.06f,0.14f,1.f},
+        {0.78f,0.10f,0.95f,1.f},  // hot purple
+        {0.90f,0.20f,1.00f,1.f},
+        {0.62f,0.08f,0.76f,1.f},
+        {0.97f,0.97f,1.00f,1.f},
+        {0.60f,0.55f,0.70f,1.f},
+        {0.18f,0.10f,0.26f,1.f},
+        {0.10f,0.95f,0.60f,1.f},
+        {0.95f,0.15f,0.40f,1.f},
+        {0.98f,0.80f,0.10f,1.f},
+        {0.07f,0.05f,0.11f,1.f},
+        {0.11f,0.07f,0.17f,1.f},
+    };
+}
+inline NyxPalette NyxPalette_Light() {
+    return {
+        {0.94f,0.94f,0.96f,1.f},
+        {0.98f,0.98f,1.00f,1.f},
+        {1.00f,1.00f,1.00f,1.f},
+        {0.26f,0.47f,0.95f,1.f},
+        {0.36f,0.57f,1.00f,1.f},
+        {0.18f,0.36f,0.80f,1.f},
+        {0.10f,0.10f,0.12f,1.f},
+        {0.45f,0.45f,0.50f,1.f},
+        {0.80f,0.80f,0.85f,1.f},
+        {0.13f,0.72f,0.33f,1.f},
+        {0.85f,0.15f,0.18f,1.f},
+        {0.75f,0.55f,0.00f,1.f},
+        {0.90f,0.90f,0.93f,1.f},
+        {0.84f,0.84f,0.88f,1.f},
+    };
+}
+inline NyxPalette NyxPalette_Vape() {
+    return {
+        {0.07f,0.07f,0.10f,1.f},
+        {0.11f,0.11f,0.15f,1.f},
+        {0.14f,0.14f,0.19f,1.f},
+        {0.00f,0.72f,0.84f,1.f},  // vape teal
+        {0.10f,0.82f,0.94f,1.f},
+        {0.00f,0.58f,0.70f,1.f},
+        {0.90f,0.95f,0.98f,1.f},
+        {0.50f,0.57f,0.63f,1.f},
+        {0.15f,0.19f,0.24f,1.f},
+        {0.20f,0.95f,0.55f,1.f},
+        {0.95f,0.22f,0.28f,1.f},
+        {0.98f,0.78f,0.20f,1.f},
+        {0.10f,0.10f,0.14f,1.f},
+        {0.14f,0.14f,0.20f,1.f},
+    };
+}
+inline NyxPalette NyxPalette_Nyx() {
+    return {
+        {0.06f,0.05f,0.09f,1.f},
+        {0.09f,0.07f,0.14f,1.f},
+        {0.12f,0.10f,0.18f,1.f},
+        {0.55f,0.30f,0.95f,1.f},  // nyx purple
+        {0.65f,0.40f,1.00f,1.f},
+        {0.44f,0.22f,0.80f,1.f},
+        {0.95f,0.93f,0.98f,1.f},
+        {0.56f,0.52f,0.65f,1.f},
+        {0.16f,0.12f,0.24f,1.f},
+        {0.34f,0.95f,0.53f,1.f},
+        {0.93f,0.26f,0.27f,1.f},
+        {0.98f,0.78f,0.20f,1.f},
+        {0.08f,0.06f,0.12f,1.f},
+        {0.12f,0.09f,0.18f,1.f},
+    };
+}
+inline NyxPalette NyxPalette_Cherry() {
+    return {
+        {0.07f,0.04f,0.05f,1.f},
+        {0.11f,0.06f,0.08f,1.f},
+        {0.15f,0.09f,0.11f,1.f},
+        {0.90f,0.20f,0.38f,1.f},  // cherry red
+        {1.00f,0.30f,0.48f,1.f},
+        {0.76f,0.14f,0.30f,1.f},
+        {0.97f,0.92f,0.93f,1.f},
+        {0.62f,0.52f,0.55f,1.f},
+        {0.22f,0.11f,0.14f,1.f},
+        {0.34f,0.95f,0.53f,1.f},
+        {0.95f,0.55f,0.20f,1.f},
+        {0.98f,0.78f,0.20f,1.f},
+        {0.09f,0.05f,0.07f,1.f},
+        {0.14f,0.08f,0.11f,1.f},
+    };
+}
+inline NyxPalette NyxPalette_Ocean() {
+    return {
+        {0.04f,0.07f,0.10f,1.f},
+        {0.06f,0.11f,0.16f,1.f},
+        {0.08f,0.15f,0.22f,1.f},
+        {0.10f,0.60f,0.90f,1.f},  // ocean blue
+        {0.20f,0.72f,1.00f,1.f},
+        {0.08f,0.48f,0.76f,1.f},
+        {0.90f,0.96f,1.00f,1.f},
+        {0.50f,0.62f,0.72f,1.f},
+        {0.10f,0.19f,0.27f,1.f},
+        {0.20f,0.95f,0.68f,1.f},
+        {0.95f,0.30f,0.30f,1.f},
+        {0.98f,0.80f,0.20f,1.f},
+        {0.05f,0.09f,0.13f,1.f},
+        {0.08f,0.14f,0.20f,1.f},
+    };
+}
+
+inline NyxPalette GetPalette(int theme) {
+    switch (theme) {
+        case 0: return NyxPalette_Midnight();
+        case 1: return NyxPalette_Incognito();
+        case 2: return NyxPalette_Neon();
+        case 3: return NyxPalette_Light();
+        case 4: return NyxPalette_Vape();
+        default:
+        case 5: return NyxPalette_Nyx();
+        case 6: return NyxPalette_Cherry();
+        case 7: return NyxPalette_Ocean();
+    }
+}
+
+// Call once after ImGui::CreateContext() and again when uiTheme changes.
+// p.bg alpha is overridden by g_cfg.uiOpacity at menu draw time.
+inline void ApplyNyxTheme(const NyxPalette& p) {
+    ImGuiStyle& s = ImGui::GetStyle();
+    s.WindowRounding    = 8.f;
+    s.ChildRounding     = 6.f;
+    s.FrameRounding     = 4.f;
+    s.GrabRounding      = 4.f;
+    s.TabRounding       = 4.f;
+    s.ScrollbarRounding = 4.f;
+    s.PopupRounding     = 4.f;
+    s.WindowBorderSize  = 1.f;
+    s.FrameBorderSize   = 0.f;
+    s.ItemSpacing       = {8.f, 6.f};
+    s.ItemInnerSpacing  = {6.f, 4.f};
+    s.FramePadding      = {8.f, 4.f};
+    s.WindowPadding     = {12.f, 10.f};
+    s.IndentSpacing     = 18.f;
+    s.ScrollbarSize     = 10.f;
+    s.GrabMinSize       = 10.f;
+    s.TabBarBorderSize  = 1.f;
+
+    ImVec4* c = s.Colors;
+    c[ImGuiCol_WindowBg]             = p.bg;
+    c[ImGuiCol_ChildBg]              = p.bg2;
+    c[ImGuiCol_PopupBg]              = p.bg2;
+    c[ImGuiCol_Border]               = p.border;
+    c[ImGuiCol_BorderShadow]         = {0,0,0,0};
+    c[ImGuiCol_FrameBg]              = p.bg3;
+    c[ImGuiCol_FrameBgHovered]       = p.headerHov;
+    c[ImGuiCol_FrameBgActive]        = p.header;
+    c[ImGuiCol_TitleBg]              = p.bg;
+    c[ImGuiCol_TitleBgActive]        = p.bg2;
+    c[ImGuiCol_TitleBgCollapsed]     = p.bg;
+    c[ImGuiCol_MenuBarBg]            = p.bg2;
+    c[ImGuiCol_ScrollbarBg]          = p.bg;
+    c[ImGuiCol_ScrollbarGrab]        = p.border;
+    c[ImGuiCol_ScrollbarGrabHovered] = p.textDim;
+    c[ImGuiCol_ScrollbarGrabActive]  = p.accent;
+    c[ImGuiCol_CheckMark]            = p.accent;
+    c[ImGuiCol_SliderGrab]           = p.accent;
+    c[ImGuiCol_SliderGrabActive]     = p.accentAct;
+    c[ImGuiCol_Button]               = p.bg3;
+    c[ImGuiCol_ButtonHovered]        = p.accentHov;
+    c[ImGuiCol_ButtonActive]         = p.accentAct;
+    c[ImGuiCol_Header]               = p.header;
+    c[ImGuiCol_HeaderHovered]        = p.headerHov;
+    c[ImGuiCol_HeaderActive]         = p.accent;
+    c[ImGuiCol_Separator]            = p.border;
+    c[ImGuiCol_SeparatorHovered]     = p.accentHov;
+    c[ImGuiCol_SeparatorActive]      = p.accent;
+    c[ImGuiCol_ResizeGrip]           = p.border;
+    c[ImGuiCol_ResizeGripHovered]    = p.accentHov;
+    c[ImGuiCol_ResizeGripActive]     = p.accent;
+    c[ImGuiCol_Tab]                  = p.bg2;
+    c[ImGuiCol_TabHovered]           = p.headerHov;
+    c[ImGuiCol_TabActive]            = p.bg3;
+    c[ImGuiCol_TabUnfocused]         = p.bg2;
+    c[ImGuiCol_TabUnfocusedActive]   = p.bg3;
+    c[ImGuiCol_Text]                 = p.text;
+    c[ImGuiCol_TextDisabled]         = p.textDim;
+    c[ImGuiCol_PlotLines]            = p.accent;
+    c[ImGuiCol_PlotLinesHovered]     = p.accentHov;
+    c[ImGuiCol_PlotHistogram]        = p.accent;
+    c[ImGuiCol_PlotHistogramHovered] = p.accentHov;
+    c[ImGuiCol_TableHeaderBg]        = p.header;
+    c[ImGuiCol_TableBorderStrong]    = p.border;
+    c[ImGuiCol_TableBorderLight]     = p.border;
+    c[ImGuiCol_TextSelectedBg]       = {p.accent.x,p.accent.y,p.accent.z,0.35f};
+    c[ImGuiCol_NavHighlight]         = p.accent;
+    c[ImGuiCol_DragDropTarget]       = p.accent;
+}
