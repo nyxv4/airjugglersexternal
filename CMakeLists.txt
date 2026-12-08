@@ -30,4 +30,6 @@ target_link_libraries(NyxExternal PRIVATE
     d3d11 dxgi dwmapi wininet psapi
 )
 
+target_compile_options(NyxExternal PRIVATE /W3)
+
 target_compile_definitions(NyxExternal PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)

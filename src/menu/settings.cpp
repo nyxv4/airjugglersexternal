@@ -69,15 +69,15 @@ void config::Load(const char* path)
     g_cfg.triggerAssist = get("trigger_assist", "0") == "1";
     g_cfg.triggerWall = get("trigger_wall", "0") == "1";
     g_cfg.aimbotFovColor = clampi(toInt(get("aimbot_fovcolor", "0"), 0), 0, 1);
-    g_cfg.aimbotSmoothX = toFloat(get("aimbot_smooth_x", get("aimbot_smooth", "0.25").c_str()), 0.25f);
-    g_cfg.aimbotSmoothY = toFloat(get("aimbot_smooth_y", get("aimbot_smooth", "0.25").c_str()), 0.25f);
+    g_cfg.aimbotSmoothX = toFloat(get("aimbot_smooth_x", get("aimbot_smooth", "0.12").c_str()), 0.12f);
+    g_cfg.aimbotSmoothY = toFloat(get("aimbot_smooth_y", get("aimbot_smooth", "0.12").c_str()), 0.12f);
     if (g_cfg.aimbotSmoothX < 0.f) g_cfg.aimbotSmoothX = 0.f;
     if (g_cfg.aimbotSmoothX > 1.f) g_cfg.aimbotSmoothX = 1.f;
     if (g_cfg.aimbotSmoothY < 0.f) g_cfg.aimbotSmoothY = 0.f;
     if (g_cfg.aimbotSmoothY > 1.f) g_cfg.aimbotSmoothY = 1.f;
     g_cfg.aimbotShake = get("aimbot_shake", "0") == "1";
-    g_cfg.aimbotShakeX = toFloat(get("aimbot_shake_x", "3"), 3.f);
-    g_cfg.aimbotShakeY = toFloat(get("aimbot_shake_y", "3"), 3.f);
+    g_cfg.aimbotShakeX = toFloat(get("aimbot_shake_x", "1.8"), 1.8f);
+    g_cfg.aimbotShakeY = toFloat(get("aimbot_shake_y", "1.8"), 1.8f);
     if (g_cfg.aimbotShakeX < 0.f) g_cfg.aimbotShakeX = 0.f;
     if (g_cfg.aimbotShakeX > 20.f) g_cfg.aimbotShakeX = 20.f;
     if (g_cfg.aimbotShakeY < 0.f) g_cfg.aimbotShakeY = 0.f;
@@ -101,6 +101,9 @@ void config::Load(const char* path)
     if (g_cfg.hitboxMaxStuds < 0.f) g_cfg.hitboxMaxStuds = 0.f;
     if (g_cfg.hitboxMaxStuds > 30.f) g_cfg.hitboxMaxStuds = 30.f;
     g_cfg.hitfixEnabled = get("hitfix_enabled", "0") == "1";
+    g_cfg.hitfixMs = toFloat(get("hitfix_ms", "100"), 100.f);
+    if (g_cfg.hitfixMs < 40.f) g_cfg.hitfixMs = 40.f;
+    if (g_cfg.hitfixMs > 200.f) g_cfg.hitfixMs = 200.f;
     g_cfg.aimbotSort = clampi(toInt(get("aimbot_sort", "0"), 0), 0, 3);
     g_cfg.bedwarsOnly = get("bedwars_only", "1") == "1";
     g_cfg.antiVoid = get("anti_void", "0") == "1";
@@ -113,7 +116,7 @@ void config::Load(const char* path)
     if (g_cfg.reachStuds > 12.f) g_cfg.reachStuds = 12.f;
     g_cfg.streamproof = get("streamproof", "1") == "1";
     g_cfg.menuKey = toInt(get("menu_key", "161"), 161);
-    g_cfg.uiTheme = clampi(toInt(get("ui_theme", "5"), 5), 0, 5);
+    g_cfg.uiTheme = clampi(toInt(get("ui_theme", "6"), 6), 0, 6);
     g_cfg.uiLayout = clampi(toInt(get("ui_layout", "1"), 1), 0, 1);
     g_cfg.uiScale = toFloat(get("ui_scale", "1"), 1.f);
     if (g_cfg.uiScale < 0.6f) g_cfg.uiScale = 0.6f;
@@ -196,6 +199,7 @@ void config::Save(const char* path)
     f << "hitbox_mult=" << g_cfg.hitboxMult << "\n";
     f << "hitbox_max=" << g_cfg.hitboxMaxStuds << "\n";
     f << "hitfix_enabled=" << g_cfg.hitfixEnabled << "\n";
+    f << "hitfix_ms=" << g_cfg.hitfixMs << "\n";
     f << "aimbot_sort=" << g_cfg.aimbotSort << "\n";
     f << "bedwars_only=" << g_cfg.bedwarsOnly << "\n";
     f << "anti_void=" << g_cfg.antiVoid << "\n";

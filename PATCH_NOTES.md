@@ -1,5 +1,12 @@
 # NYX External — Patch Notes
 
+## v48 — Aimassist / Shake / Hitbox / Hitfix fixes + IncognitoX UI
+- Fix: aimassist smoothing is now frame-rate independent (dt-based lerp)
+- Fix: shake now applies oscillator offset to aim point, not to mouse delta
+- Fix: hitbox expander no longer compounds on rescan; orig size locked on first capture
+- Fix: hitfix rising-edge click detection, full CFrame freeze (pos+rot), offset validation with log
+- Feat: incognito theme (uiTheme=6) with new menu layout and status strip
+
 ## v10 — UI Themes
 - 4 switchable menu themes: Midnight, Incognito, Neon, Light
 - Live accent color picker (tints sliders, tabs, buttons, checkmarks)

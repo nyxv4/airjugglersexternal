@@ -38,10 +38,11 @@ struct Settings
     bool triggerAssist = false;  // click when crosshair is over an enemy
     bool triggerWall = false;    // don't trigger through walls (raycast)
     int aimbotFovColor = 0;      // 0 = white, 1 = black
-    float aimbotSmoothX = 0.25f; // 0..1 per-axis pull strength
-    float aimbotSmoothY = 0.25f;
-    float aimbotShakeX = 3.f;    // px jitter per axis
-    float aimbotShakeY = 3.f;
+    // 0.0 = no pull, 1.0 = instant snap (frame-rate independent)
+    float aimbotSmoothX = 0.12f;
+    float aimbotSmoothY = 0.12f;
+    float aimbotShakeX = 1.8f;  // px oscillator amplitude per axis
+    float aimbotShakeY = 1.8f;
     float aimbotRange = 60.f;    // studs
     bool aimbotSmoothing = true;
     bool aimbotShake = false;
@@ -65,6 +66,7 @@ struct Settings
     // hit fix: plants your character while swinging so hits register
     // consistently regardless of ping/fps
     bool hitfixEnabled = false;
+    float hitfixMs = 100.f;     // ms to hold the CFrame freeze after click
 
     // target priority: 0 = crosshair, 1 = nearest, 2 = lowest hp, 3 = none
     int aimbotSort = 0;
@@ -86,7 +88,7 @@ struct Settings
     int menuKey = 0xA1;         // VK_RSHIFT
 
     // ui
-    int uiTheme = 5;            // 0=midnight 1=incognito 2=neon 3=light 4=vape 5=nyx
+    int uiTheme = 6;            // 0=midnight 1=incognito 2=neon 3=light 4=vape 5=nyx 6=incognitox
     int uiLayout = 1;           // sidebar is the only layout now
     float accent[3] = { 0.55f, 0.30f, 0.95f }; // nyx purple
     float uiScale = 1.f;        // imgui font/global scale
@@ -101,7 +103,7 @@ struct Settings
 
 extern Settings g_cfg;
 
-inline const char* NYX_VERSION = "47";
+inline const char* NYX_VERSION = "48";
 
 namespace config
 {

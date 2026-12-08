@@ -16,6 +16,9 @@
 #include <fstream>
 #include <chrono>
 #include <mutex>
+#include <algorithm>
+#include <cfloat>
+#include <TlHelp32.h>
 #include <cstdarg>
 #include <cstdlib>
 #include <cctype>
@@ -101,6 +104,22 @@ static bool g_aimbotActive = false;
 static Vec2 g_localScreen;
 static float g_localX, g_localY; // screen center of roblox client
 // (g_lastSwingAt removed - hitfix no longer tracks swing windows)
+
+// frame timing for dt-based aimbot smoothing + the shake oscillator.
+// updated once per render-loop iteration before any feature runs
+static float g_frameDt = 0.016f;
+static double g_shakeTimer = 0.0;
+
+// small xorshift rng - replaces rand() in feature code so shake/humanize
+// don't share the global CRT state
+static uint32_t g_rngState = 0x9E3779B9u;
+static float Rand01()
+{
+    uint32_t x = g_rngState;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    g_rngState = x;
+    return (x >> 8) * (1.f / 16777216.f);
+}
 
 // ---------------- kit esp ----------------
 // bedwars kits + generic kit names; matched case-insensitively against
@@ -1681,24 +1700,33 @@ static void RunAimbot()
         g_aimRayBlocked = !g_occluders.empty() && RayBlocked(eye, g_aimRayWorld);
     }
 
-    float sx = g_cfg.aimbotSmoothing ? g_cfg.aimbotSmoothX : 1.f;
-    float sy = g_cfg.aimbotSmoothing ? g_cfg.aimbotSmoothY : 1.f;
-    float mx = (tx - cx) * sx;
-    float my = (ty - cy) * sy;
-    // shake jitters the actual mouse movement, not the aim point - the old
-    // version jittered the target coords so smoothing ate most of it
+    // frame-rate independent pull: smoothX/Y are "fraction per 60fps-frame"
+    // rates converted to this frame's fraction via exponential decay
+    float dt = std::clamp(g_frameDt, 0.001f, 0.05f);
+    float sX = g_cfg.aimbotSmoothing ? g_cfg.aimbotSmoothX : 1.f;
+    float sY = g_cfg.aimbotSmoothing ? g_cfg.aimbotSmoothY : 1.f;
+    float fx = 1.f - std::pow(1.f - sX, dt * 60.f);
+    float fy = 1.f - std::pow(1.f - sY, dt * 60.f);
+
+    // shake offsets the aim POINT before smoothing - a figure-8
+    // (Lissajous) oscillator looks human and isn't eaten by the pull
+    float shakeTx = tx, shakeTy = ty;
     if (g_cfg.aimbotShake)
     {
-        mx += ((rand() % 200) - 100) / 100.f * g_cfg.aimbotShakeX;
-        my += ((rand() % 200) - 100) / 100.f * g_cfg.aimbotShakeY;
+        shakeTx += (float)(std::sin(g_shakeTimer * 7.3) * g_cfg.aimbotShakeX);
+        shakeTy += (float)(std::cos(g_shakeTimer * 11.1) * g_cfg.aimbotShakeY);
     }
+
+    float mx = (shakeTx - cx) * fx * g_cfg.aimbotSpeed;
+    float my = (shakeTy - cy) * fy * g_cfg.aimbotSpeed;
+
     // humanized aim: irregular rhythm (~12% frame skip), subtle curved
     // path (perpendicular arc, direction fixed per target name), and
     // micro jitter on top of smoothing - looks less robotic than a
     // constant-velocity pull
     if (g_cfg.aimbotHuman)
     {
-        if (rand() % 100 < 12) return;
+        if (Rand01() < 0.12f) return;
         float ddx = tx - cx, ddy = ty - cy;
         float dd = sqrtf(ddx * ddx + ddy * ddy);
         if (dd > 1.f)
@@ -1711,11 +1739,9 @@ static void RunAimbot()
             mx += nx * arc * sgn * 0.12f;
             my += ny * arc * sgn * 0.12f;
         }
-        mx += ((rand() % 120) - 60) / 100.f;
-        my += ((rand() % 120) - 60) / 100.f;
+        mx += (Rand01() * 2.f - 1.f) * 0.6f;
+        my += (Rand01() * 2.f - 1.f) * 0.6f;
     }
-    mx *= g_cfg.aimbotSpeed;
-    my *= g_cfg.aimbotSpeed;
     AimMove(mx, my);
 }
 
@@ -1728,7 +1754,6 @@ static void RunAimbot()
 struct HitboxEntry { uintptr_t prim; Vec3 orig; Vec3 expected; DWORD lastWrite; };
 static std::unordered_map<uintptr_t, HitboxEntry> g_hitboxMap;
 static std::vector<uintptr_t> g_hitboxParts;
-static DWORD g_hitboxScanAt = 0;
 static bool g_hitboxActive = false;
 
 static Vec3 HitboxExpected(const Vec3& orig)
@@ -1745,10 +1770,57 @@ static Vec3 HitboxExpected(const Vec3& orig)
 
 static void RestoreHitboxes()
 {
-    for (auto& [part, e] : g_hitboxMap)
-        if (e.prim) g_mem.Write<Vec3>(e.prim + OFF("Primitive", "Size"), e.orig);
+    if (g_mem.IsAttached())
+        for (auto& [part, e] : g_hitboxMap)
+            if (e.prim) g_mem.Write<Vec3>(e.prim + OFF("Primitive", "Size"), e.orig);
     g_hitboxMap.clear();
     g_hitboxParts.clear();
+}
+
+// one-shot population of parts + orig sizes. NEVER called while
+// g_hitboxMap is non-empty - re-reading sizes off already-expanded
+// primitives is what compounded the multiplier every rescan
+static void ScanHitboxParts()
+{
+    if (!g_hitboxMap.empty()) return;
+
+    g_hitboxParts.clear();
+    auto& w = sdk::Get();
+    if (!w.localPlayer) return;
+    uintptr_t localTeam = g_mem.ReadPtr(w.localPlayer + OFF("Player", "Team"));
+
+    std::unordered_set<uintptr_t> seen;
+    for (auto& [paddr, cp] : g_cache)
+    {
+        if (cp.character == 0) continue;
+        if (localTeam && cp.team == localTeam) continue;
+        if (cp.hrp) { g_hitboxParts.push_back(cp.hrp); seen.insert(cp.hrp); }
+    }
+    for (auto& n : g_npcs)
+        if (n.hrp) { g_hitboxParts.push_back(n.hrp); seen.insert(n.hrp); }
+
+    for (uintptr_t part : g_hitboxParts)
+    {
+        uintptr_t prim = g_mem.ReadPtr(part + OFF("BasePart", "Primitive"));
+        if (!prim) continue;
+        Vec3 orig = g_mem.Read<Vec3>(prim + OFF("Primitive", "Size"));
+        // sanity: reject degenerate/absurd sizes - a bad read here would
+        // become the "original" we restore to later
+        if (orig.x < 0.05f || orig.y < 0.05f || orig.z < 0.05f) continue;
+        if (orig.x > 50.f  || orig.y > 50.f  || orig.z > 50.f)  continue;
+        HitboxEntry e{};
+        e.prim = prim;
+        e.orig = orig;
+        e.expected = HitboxExpected(orig);
+        g_hitboxMap[part] = e;
+    }
+}
+
+// primitive pointers must stay inside the target's private heap -
+// non-null, 16-byte aligned, canonical user-mode VA
+static bool PrimSane(uintptr_t prim)
+{
+    return prim >= 0x10000 && prim <= 0x7FFFFFFFFFFF && (prim & 0xF) == 0;
 }
 
 static void RunHitbox()
@@ -1768,64 +1840,49 @@ static void RunHitbox()
     g_hitboxActive = true;
 
     DWORD now = GetTickCount();
-    auto& w = sdk::Get();
-    if (!w.localPlayer) return;
-    uintptr_t localTeam = g_mem.ReadPtr(w.localPlayer + OFF("Player", "Team"));
 
-    if (now >= g_hitboxScanAt)
-    {
-        g_hitboxScanAt = now + 500;
-        g_hitboxParts.clear();
-        std::unordered_set<uintptr_t> seen;
-        for (auto& [paddr, cp] : g_cache)
-        {
-            if (cp.character == 0) continue;
-            if (localTeam && cp.team == localTeam) continue;
-            if (cp.hrp) { g_hitboxParts.push_back(cp.hrp); seen.insert(cp.hrp); }
-        }
-        for (auto& n : g_npcs)
-            if (n.hrp) { g_hitboxParts.push_back(n.hrp); seen.insert(n.hrp); }
-        for (auto it = g_hitboxMap.begin(); it != g_hitboxMap.end();)
-            it = seen.count(it->first) ? std::next(it) : g_hitboxMap.erase(it);
-    }
+    // populate once per hold; the map is only cleared by RestoreHitboxes()
+    // so orig sizes can never be re-captured from expanded primitives
+    if (g_hitboxMap.empty()) ScanHitboxParts();
 
     // throttled writes: check drift at ~12hz per part, never every frame.
     // roblox resets primitive size on its own schedule; 80ms is fast
     // enough that the hitbox stays expanded without a write storm.
-    for (uintptr_t part : g_hitboxParts)
+    for (auto it = g_hitboxMap.begin(); it != g_hitboxMap.end();)
     {
-        auto it = g_hitboxMap.find(part);
-        if (it == g_hitboxMap.end())
-        {
-            uintptr_t prim = g_mem.ReadPtr(part + OFF("BasePart", "Primitive"));
-            if (!prim) continue;
-            Vec3 orig = g_mem.Read<Vec3>(prim + OFF("Primitive", "Size"));
-            HitboxEntry e{ prim, orig, HitboxExpected(orig), 0 };
-            g_hitboxMap[part] = e;
-            it = g_hitboxMap.find(part);
-        }
         HitboxEntry& e = it->second;
-        if (now - e.lastWrite < 80) continue;
+        if (!PrimSane(e.prim)) { it = g_hitboxMap.erase(it); continue; }
+        if (now - e.lastWrite < 80) { ++it; continue; }
         Vec3 cur = g_mem.Read<Vec3>(e.prim + OFF("Primitive", "Size"));
         if (cur.x != e.expected.x || cur.y != e.expected.y || cur.z != e.expected.z)
         {
             g_mem.Write<Vec3>(e.prim + OFF("Primitive", "Size"), e.expected);
             e.lastWrite = now;
         }
+        ++it;
     }
 }
 
 // ---------------- movement diagnostic + hit fix ----------------
-// hitfix v44: plants HRP velocity during swing windows so hits register
-// consistently. v43 removed all writes because the old version held the
-// plant for the entire LMB-hold - that killed sprint. now the window is
-// a short ~100ms tail after each click and it never touches Y velocity
-// (jumps/gravity stay intact). velocity + spin are still read out for
-// the diagnostics panel.
+// hitfix v48: on each fresh LMB click the local HRP's position AND
+// rotation are captured, then written back every frame for hitfixMs.
+// freezing both halves of the primitive's transform is what makes the
+// plant stick - position-only writes get corrected by the physics
+// engine on the very next step while the character rotates. velocity
+// and spin are still read out for the diagnostics panel.
 
 static uintptr_t g_hitfixHrp = 0, g_hitfixPrim = 0;
 static DWORD g_hitfixRefresh = 0;
 static Vec3 g_moveVel{}, g_moveAngVel{};
+// hitfix freeze state - captured on click, rewritten every frame until
+// the freeze window expires
+static bool s_lmbPrev = false;
+static bool s_freezing = false;
+static DWORD s_freezeUntil = 0;
+static Vec3 s_frozenPos{};
+struct Rot9 { float m[9]; };
+static Rot9 s_frozenRot{};
+static uintptr_t LocalHumanoid();
 
 static bool LocalToolIsBow()
 {
@@ -1859,6 +1916,7 @@ static void RunHitfix()
     {
         g_hitfixHrp = 0; g_hitfixPrim = 0; g_hitfixRefresh = 0;
         g_moveVel = {}; g_moveAngVel = {};
+        s_freezing = false; s_lmbPrev = false;
         return;
     }
     if (LocalToolIsBow()) return; // never plant while drawing a bow
@@ -1866,7 +1924,7 @@ static void RunHitfix()
     DWORD now = GetTickCount();
 
     auto& w = sdk::Get();
-    if (!w.localPlayer) { g_moveVel = {}; g_moveAngVel = {}; return; }
+    if (!w.localPlayer) { g_moveVel = {}; g_moveAngVel = {}; s_freezing = false; return; }
 
     if (now >= g_hitfixRefresh || !g_hitfixPrim)
     {
@@ -1884,27 +1942,72 @@ static void RunHitfix()
             }
         }
         g_hitfixPrim = g_hitfixHrp ? g_mem.ReadPtr(g_hitfixHrp + OFF("BasePart", "Primitive")) : 0;
+        // a bad primitive pointer means a broken offset/read - log once
+        // per refresh instead of silently writing into the void
+        static bool primBadLogged = false;
+        if (!PrimSane(g_hitfixPrim))
+        {
+            if (!primBadLogged) { primBadLogged = true; Log("[nyx] hitfix: bad prim 0x%llx", (unsigned long long)g_hitfixPrim); }
+            g_hitfixPrim = 0;
+        }
+        else primBadLogged = false;
     }
-    if (!g_hitfixPrim) { g_moveVel = {}; g_moveAngVel = {}; return; }
+    if (!g_hitfixPrim) { g_moveVel = {}; g_moveAngVel = {}; s_freezing = false; return; }
 
     // diagnostics always fresh - read-only, harmless
     g_moveVel = g_mem.Read<Vec3>(g_hitfixPrim + OFF("Primitive", "AssemblyLinearVelocity"));
     g_moveAngVel = g_mem.Read<Vec3>(g_hitfixPrim + OFF("Primitive", "AssemblyAngularVelocity"));
 
-    // short plant window: ~100ms after each fresh click, nothing more.
-    // the old version held this for the whole LMB press - that's what
-    // made sprint feel broken.
-    static DWORD swingUntil = 0;
-    if (GetAsyncKeyState(VK_LBUTTON) & 0x8000)
-        swingUntil = now + 100;
-    if (now > swingUntil) return;
+    // never freeze while dead or knocked - the character is already
+    // ragdolled and position writes would fight the get-up animation
+    if (g_localKnocked) { s_freezing = false; return; }
+    static uintptr_t s_hum = 0;
+    static DWORD s_humAt = 0;
+    if (now >= s_humAt || !s_hum)
+    {
+        s_humAt = now + 500;
+        s_hum = LocalHumanoid();
+    }
+    if (s_hum && g_mem.Read<float>(s_hum + OFF("Humanoid", "Health")) <= 0.f)
+    { s_freezing = false; return; }
 
-    // plant only inside the swing window: zero XZ drift + spin, keep Y
-    // so jumps and gravity are untouched
-    if (g_moveVel.x != 0.f || g_moveVel.z != 0.f)
-        g_mem.Write<Vec3>(g_hitfixPrim + OFF("Primitive", "AssemblyLinearVelocity"), { 0.f, g_moveVel.y, 0.f });
-    if (g_moveAngVel.x != 0.f || g_moveAngVel.y != 0.f || g_moveAngVel.z != 0.f)
-        g_mem.Write<Vec3>(g_hitfixPrim + OFF("Primitive", "AssemblyAngularVelocity"), { 0.f, 0.f, 0.f });
+    // rising-edge click detection - holding LMB must not keep extending
+    // the freeze or the character never moves again
+    bool lmbNow = key_down(VK_LBUTTON);
+    bool rising = lmbNow && !s_lmbPrev;
+    s_lmbPrev = lmbNow;
+
+    if (rising)
+    {
+        Vec3 pos = g_mem.Read<Vec3>(g_hitfixPrim + OFF("Primitive", "Position"));
+        Rot9 rot{};
+        g_mem.Read(g_hitfixPrim + OFF("Primitive", "Rotation"), &rot, sizeof(rot));
+        if (pos.x != 0.f || pos.y != 0.f || pos.z != 0.f)
+        {
+            s_frozenPos = pos;
+            s_frozenRot = rot;
+            s_freezing = true;
+            s_freezeUntil = now + (DWORD)g_cfg.hitfixMs;
+            Log("[nyx] hitfix: freeze start pos=(%.1f,%.1f,%.1f)",
+                pos.x, pos.y, pos.z);
+        }
+    }
+
+    if (s_freezing)
+    {
+        if (now >= s_freezeUntil)
+        {
+            s_freezing = false;
+            Log("[nyx] hitfix: freeze end");
+        }
+        else
+        {
+            // write both halves of the transform every frame - position
+            // alone gets corrected by physics while the character rotates
+            g_mem.Write<Vec3>(g_hitfixPrim + OFF("Primitive", "Position"), s_frozenPos);
+            g_mem.Write<Rot9>(g_hitfixPrim + OFF("Primitive", "Rotation"), s_frozenRot);
+        }
+    }
 }
 
 static uintptr_t LocalHrpPrimitive()
@@ -2303,6 +2406,45 @@ static void ApplyTheme()
         s.ItemSpacing = { 8, 7 };
         break;
 
+    case 6: // incognitox: near-black panels, discord-blue accent
+    {
+        const ImVec4 discord{ 0.345f, 0.396f, 0.949f, 1.f };   // #5865F2
+        const ImVec4 discordHov{ 0.278f, 0.322f, 0.769f, 1.f }; // #4752c4
+        c[ImGuiCol_WindowBg] = { 0.051f, 0.051f, 0.051f, 0.98f };   // #0d0d0d
+        c[ImGuiCol_ChildBg] = { 0.086f, 0.086f, 0.086f, 1.f };      // #161616
+        c[ImGuiCol_PopupBg] = { 0.063f, 0.063f, 0.063f, 0.98f };
+        c[ImGuiCol_Border] = { 0.169f, 0.169f, 0.169f, 1.f };       // #2b2b2b
+        c[ImGuiCol_FrameBg] = { 0.086f, 0.086f, 0.086f, 1.f };
+        c[ImGuiCol_FrameBgHovered] = { 0.110f, 0.110f, 0.110f, 1.f };
+        c[ImGuiCol_FrameBgActive] = { 0.135f, 0.135f, 0.135f, 1.f };
+        c[ImGuiCol_Button] = { 0.110f, 0.110f, 0.110f, 1.f };
+        c[ImGuiCol_ButtonHovered] = discordHov;
+        c[ImGuiCol_ButtonActive] = discord;
+        c[ImGuiCol_CheckMark] = discord;
+        c[ImGuiCol_SliderGrab] = discord;
+        c[ImGuiCol_SliderGrabActive] = discordHov;
+        c[ImGuiCol_Tab] = { 0.051f, 0.051f, 0.051f, 1.f };
+        c[ImGuiCol_TabHovered] = { 0.200f, 0.200f, 0.200f, 1.f };
+        c[ImGuiCol_TabSelected] = { 0.086f, 0.086f, 0.086f, 1.f };
+        c[ImGuiCol_Header] = { discord.x * 0.35f, discord.y * 0.35f, discord.z * 0.35f, 1.f };
+        c[ImGuiCol_HeaderHovered] = discord;
+        c[ImGuiCol_Separator] = { 0.169f, 0.169f, 0.169f, 1.f };
+        c[ImGuiCol_Text] = { 0.949f, 0.949f, 0.949f, 1.f };          // #f2f2f2
+        c[ImGuiCol_TextDisabled] = { 0.608f, 0.608f, 0.608f, 1.f };  // #9b9b9b
+        c[ImGuiCol_ScrollbarBg] = { 0.040f, 0.040f, 0.040f, 1.f };
+        c[ImGuiCol_ScrollbarGrab] = { 0.220f, 0.220f, 0.220f, 1.f };
+        s.WindowRounding = 8.f;
+        s.ChildRounding = 6.f;
+        s.FrameRounding = 5.f;
+        s.PopupRounding = 6.f;
+        s.WindowBorderSize = 1.f;
+        s.ChildBorderSize = 0.f;
+        s.FrameBorderSize = 0.f;
+        s.WindowPadding = { 0, 0 };
+        s.ItemSpacing = { 8, 6 };
+        break;
+    }
+
     default: // 0 midnight: dark blue-grey, cyan accent
         c[ImGuiCol_WindowBg] = { 0.06f, 0.07f, 0.10f, 0.96f };
         c[ImGuiCol_ChildBg] = { 0.08f, 0.09f, 0.13f, 1.f };
@@ -2326,46 +2468,7 @@ static void ApplyTheme()
     }
 }
 
-// ---------------- nyx ui kit ----------------
-// cards auto-size to their contents; tabs lay cards out in two columns
-
-static ImVec4 AccColor() { return { g_cfg.accent[0], g_cfg.accent[1], g_cfg.accent[2], 1.f }; }
-
-static void CardBegin(const char* id, const char* title)
-{
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.085f, 0.085f, 0.115f, 1.f));
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(12, 10));
-    ImGui::BeginChild(id, ImVec2(0, 0),
-        ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_Borders |
-        ImGuiChildFlags_AlwaysUseWindowPadding);
-    ImGui::PushStyleColor(ImGuiCol_Text, AccColor());
-    ImGui::TextUnformatted(title);
-    ImGui::PopStyleColor();
-    ImGui::Spacing();
-}
-
-static void CardEnd()
-{
-    ImGui::EndChild();
-    ImGui::PopStyleVar();
-    ImGui::PopStyleColor();
-    ImGui::Spacing();
-}
-
-// two-column card area: left gets ~half, right gets the rest; both
-// scroll independently if cards overflow
-static void ColsBegin()
-{
-    float avail = ImGui::GetContentRegionAvail().x;
-    ImGui::BeginChild("##colL", ImVec2(avail * 0.5f - 5.f, 0), false);
-}
-static void ColsMid()
-{
-    ImGui::EndChild();
-    ImGui::SameLine();
-    ImGui::BeginChild("##colR", ImVec2(0, 0), false);
-}
-static void ColsEnd() { ImGui::EndChild(); }
+// ---------------- nyx ui kit (incognitox layout) ----------------
 
 // hitbox esp enemy color picker value -> imgui color
 static ImU32 HitboxEspColor()
@@ -2375,307 +2478,321 @@ static ImU32 HitboxEspColor()
     return IM_COL32(255, 80, 80, 255);
 }
 
-static void MenuAim()
+static ImU32 AccentU32() { return ImGui::GetColorU32(ImGuiCol_CheckMark); }
+
+// capsule toggle - fully custom drawn, flips the bool directly so
+// config save/load is unaffected (settings are read from g_cfg anyway)
+static bool Toggle(const char* label, bool* v)
 {
-    ImGui::Checkbox("Enabled", &g_cfg.aimbotEnabled);
-    ImGui::Checkbox("Use FOV", &g_cfg.aimbotUseFov);
-    if (g_cfg.aimbotUseFov)
-        ImGui::SliderFloat("FOV size", &g_cfg.aimbotFov, 10.f, 360.f, "%.0f px");
-    ImGui::Checkbox("Draw FOV", &g_cfg.aimbotDrawFov);
-    if (g_cfg.aimbotDrawFov)
-    {
-        const char* fcols[] = { "White", "Black" };
-        ImGui::Combo("FOV color", &g_cfg.aimbotFovColor, fcols, 2);
-    }
-    ImGui::Checkbox("Raycast debug", &g_cfg.aimbotRaycast);
-    if (g_cfg.aimbotRaycast)
-        ImGui::TextDisabled("Draws ray to target - green clear, red blocked");
-    ImGui::Checkbox("Humanized aim", &g_cfg.aimbotHuman);
-    if (g_cfg.aimbotHuman)
-        ImGui::TextDisabled("Arc + jitter + irregular rhythm");
-    ImGui::Checkbox("Trigger assist", &g_cfg.triggerAssist);
-    if (g_cfg.triggerAssist)
-    {
-        ImGui::TextDisabled("Clicks when crosshair is over an enemy");
-        ImGui::Checkbox("Trigger wall check", &g_cfg.triggerWall);
-    }
-    ImGui::Checkbox("Enable smoothing", &g_cfg.aimbotSmoothing);
-    if (g_cfg.aimbotSmoothing)
-    {
-        ImGui::SliderFloat("Smoothing X", &g_cfg.aimbotSmoothX, 0.f, 1.f, "%.2f");
-        ImGui::SliderFloat("Smoothing Y", &g_cfg.aimbotSmoothY, 0.f, 1.f, "%.2f");
-    }
-    ImGui::Checkbox("Enable shake", &g_cfg.aimbotShake);
-    if (g_cfg.aimbotShake)
-    {
-        ImGui::SliderFloat("Shake X", &g_cfg.aimbotShakeX, 0.f, 20.f, "%.0f px");
-        ImGui::SliderFloat("Shake Y", &g_cfg.aimbotShakeY, 0.f, 20.f, "%.0f px");
-    }
-    ImGui::SliderFloat("Aim speed", &g_cfg.aimbotSpeed, 0.1f, 3.f, "%.1fx");
-    ImGui::Checkbox("Enable prediction", &g_cfg.aimbotPrediction);
-    if (g_cfg.aimbotPrediction)
-        ImGui::SliderFloat("Prediction (ms)", &g_cfg.aimbotPredMs, 0.f, 500.f, "%.0f");
-    const char* sorts[] = { "Crosshair", "Nearest", "Lowest HP", "None" };
-    ImGui::Combo("Priority", &g_cfg.aimbotSort, sorts, 4);
-    ImGui::Checkbox("BedWars check", &g_cfg.bedwarsOnly);
-    if (g_cfg.bedwarsOnly)
-        ImGui::TextDisabled("Gates aim assist");
-    ImGui::SliderFloat("Range (studs)", &g_cfg.aimbotRange, 5.f, 150.f, "%.0f");
-    ImGui::Combo("Activation", &g_cfg.aimbotMode, kActModes, 3);
-    RebindButton("Key", &g_cfg.aimbotKey);
-    if (g_cfg.aimbotMode == 1)
-        ImGui::TextDisabled("Press %s to toggle aim assist", VkName(g_cfg.aimbotKey));
-    ImGui::Separator();
-    ImGui::Text("Checks");
-    ImGui::Checkbox("Team check", &g_cfg.aimbotTeamCheck);
-    ImGui::Checkbox("Knock check", &g_cfg.aimbotKnockCheck);
-    ImGui::Checkbox("Wall check", &g_cfg.aimbotWallCheck);
-    ImGui::Checkbox("Health check", &g_cfg.aimbotHealthCheck);
-    ImGui::Checkbox("Range check", &g_cfg.aimbotRangeCheck);
+    ImGui::PushID(label);
+    ImVec2 pos = ImGui::GetCursorScreenPos();
+    ImVec2 ts = ImGui::CalcTextSize(label);
+    const float h = 15.f, w = 28.f, gap = 8.f;
+    float rh = ts.y > h ? ts.y : h;
+    float total = ts.x + gap + w;
+    ImGui::InvisibleButton("##tg", { total, rh });
+    bool clicked = ImGui::IsItemClicked();
+    if (clicked) *v = !*v;
+    bool hov = ImGui::IsItemHovered();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    float cy = pos.y + (rh - h) * 0.5f;
+    ImU32 track = *v ? AccentU32() : IM_COL32(43, 43, 43, 255);
+    if (hov && !*v) track = IM_COL32(58, 58, 58, 255);
+    dl->AddRectFilled({ pos.x + ts.x + gap, cy }, { pos.x + ts.x + gap + w, cy + h },
+        track, h * 0.5f);
+    float kx = *v ? pos.x + ts.x + gap + w - h * 0.5f - 2.f
+                 : pos.x + ts.x + gap + h * 0.5f + 2.f;
+    dl->AddCircleFilled({ kx, cy + h * 0.5f }, h * 0.5f - 2.5f, IM_COL32(240, 240, 240, 240));
+    dl->AddText(pos, ImGui::GetColorU32(ImGuiCol_Text), label);
+    ImGui::PopID();
+    return clicked;
 }
 
-static void CardHitboxExpander()
+// small colored dot + label, drawn inline (box esp enemy/team legend)
+static void ColorChip(ImU32 col, const char* label)
 {
-    ImGui::Checkbox("Enable Hitboxes", &g_cfg.hitboxEnabled);
-    ImGui::SliderFloat("Hitbox size", &g_cfg.hitboxMult, 1.f, 6.f, "%.1fx");
-    ImGui::SliderFloat("Max studs", &g_cfg.hitboxMaxStuds, 0.f, 30.f, "%.1f");
-    ImGui::Combo("Activation", &g_cfg.hitboxMode, kActModes, 3);
-    RebindButton("Key", &g_cfg.hitboxKey);
-    ImGui::TextDisabled("Expands enemy HRPs - rate-limited writes");
+    ImGui::PushID(label);
+    ImVec2 pos = ImGui::GetCursorScreenPos();
+    ImVec2 ts = ImGui::CalcTextSize(label);
+    ImGui::InvisibleButton("##chip", { ts.x + 14.f, ts.y });
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddCircleFilled({ pos.x + 5.f, pos.y + ts.y * 0.5f }, 4.5f, col);
+    dl->AddText({ pos.x + 14.f, pos.y }, ImGui::GetColorU32(ImGuiCol_TextDisabled), label);
+    ImGui::PopID();
 }
 
-static void CardHitboxEsp()
+static void SectionHeader(const char* txt)
 {
-    ImGui::Checkbox("Hitbox ESP", &g_cfg.espHitbox);
-    if (g_cfg.espHitbox)
-    {
-        ImGui::SliderFloat("Distance", &g_cfg.espHitboxDist, 25.f, 500.f, "%.0f studs");
-        const char* hcols[] = { "Red", "Accent", "White" };
-        ImGui::Combo("Colour", &g_cfg.espHitboxColor, hcols, 3);
-    }
-    ImGui::TextDisabled("Draws real body-part bounds - visual only");
+    ImVec2 pos = ImGui::GetCursorScreenPos();
+    float w = ImGui::GetContentRegionAvail().x;
+    ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.60f, 0.60f, 0.60f, 1.f));
+    ImGui::TextUnformatted(txt);
+    ImGui::PopStyleColor();
+    float y = pos.y + ImGui::GetTextLineHeight() * 0.5f;
+    ImVec2 cur = ImGui::GetCursorScreenPos();
+    ImGui::GetWindowDrawList()->AddLine({ cur.x + 6.f, y }, { pos.x + w, y },
+        IM_COL32(43, 43, 43, 255));
+    ImGui::Spacing();
 }
 
-static void CardHitFix()
+// compact key selector - same rebind path as RebindButton but sized for
+// inline use next to a toggle
+static void KeySelect(const char* label, int* target)
 {
-    ImGui::Checkbox("Hit Fix", &g_cfg.hitfixEnabled);
-    ImGui::TextDisabled("Plants you ~100ms per click - sprint safe");
-    if (g_cfg.hitfixEnabled)
-    {
-        ImGui::Text("Vel:  %.1f, %.1f, %.1f", g_moveVel.x, g_moveVel.y, g_moveVel.z);
-        ImGui::Text("Spin: %.1f, %.1f, %.1f", g_moveAngVel.x, g_moveAngVel.y, g_moveAngVel.z);
-    }
+    char buf[80];
+    if (g_rebindTarget == target)
+        snprintf(buf, sizeof(buf), "%s: press a key...", label);
+    else
+        snprintf(buf, sizeof(buf), "%s: %s", label, VkName(*target));
+    if (ImGui::Button(buf, { 110, 0 }))
+        g_rebindTarget = (g_rebindTarget == target) ? nullptr : target;
 }
 
-static void CardReach()
+static void ModeCombo(int* mode)
 {
-    ImGui::TextDisabled("Reach removed - it wrote HRP positions");
-    ImGui::TextDisabled("and caused random teleports. Distance");
-    ImGui::TextDisabled("ESP still shows enemy ranges.");
-}
-
-static void CardPlayerEsp()
-{
-    ImGui::Checkbox("Box ESP", &g_cfg.espBox);
-    ImGui::Checkbox("Name ESP", &g_cfg.espName);
-    ImGui::Checkbox("Distance ESP", &g_cfg.espDistance);
-    ImGui::Checkbox("Health ESP", &g_cfg.espHealth);
-    ImGui::Checkbox("Snap Lines", &g_cfg.espSnaplines);
-    ImGui::Checkbox("Team Check", &g_cfg.espTeamCheck);
-    ImGui::Checkbox("Show Teammates", &g_cfg.espShowTeammates);
-    ImGui::Checkbox("Kit ESP", &g_cfg.espKit);
-    ImGui::Checkbox("Visible only", &g_cfg.espVisCheck);
-    if (g_cfg.espVisCheck)
-        ImGui::TextDisabled("Hides ESP on players behind walls (raycast)");
-    ImGui::Checkbox("Vis rays", &g_cfg.espVisRay);
-    if (g_cfg.espVisRay)
-        ImGui::TextDisabled("Crosshair->player line, green=clear red=blocked");
-    ImGui::Checkbox("Chams", &g_cfg.espChams);
-    ImGui::Checkbox("Skeleton", &g_cfg.espSkeleton);
-}
-
-static void CardWorldEsp()
-{
-    ImGui::Checkbox("Object ESP", &g_cfg.objEsp);
-    if (g_cfg.objEsp)
-        ImGui::SliderFloat("Object dist", &g_cfg.objEspDist, 25.f, 1000.f, "%.0f studs");
-    ImGui::TextDisabled("Marks hidden metal, orbs, bees, traps, drops and kit objects");
-}
-
-static void CardMovement()
-{
-    ImGui::Checkbox("Speed", &g_cfg.moveSpeedOn);
-    if (g_cfg.moveSpeedOn)
-        ImGui::SliderFloat("Walkspeed", &g_cfg.moveSpeed, 16.f, 100.f, "%.0f");
-    ImGui::Checkbox("Jump", &g_cfg.jumpPowerOn);
-    if (g_cfg.jumpPowerOn)
-        ImGui::SliderFloat("Jump power", &g_cfg.jumpPower, 0.f, 300.f, "%.0f");
-    ImGui::Checkbox("Anti-AFK", &g_cfg.antiAfk);
-    ImGui::Separator();
-    ImGui::TextDisabled("Experimental");
-    ImGui::Checkbox("Fly##mv", &g_cfg.flyOn);
-    if (g_cfg.flyOn)
-    {
-        RebindButton("Fly key", &g_cfg.flyKey);
-        ImGui::SliderFloat("Fly speed", &g_cfg.flySpeed, 5.f, 200.f, "%.0f");
-    }
-    ImGui::Checkbox("Spin##mv", &g_cfg.spinOn);
-    if (g_cfg.spinOn)
-    {
-        RebindButton("Spin key", &g_cfg.spinKey);
-        ImGui::SliderFloat("Spin deg/s", &g_cfg.spinSpeed, 0.f, 2000.f, "%.0f");
-    }
-}
-
-static void CardWorld()
-{
-    ImGui::Checkbox("Streamproof", &g_cfg.streamproof);
-    if (g_cfg.streamproof) g_overlay.ApplyStreamproof();
-    ImGui::Separator();
-    ImGui::Checkbox("Anti-void", &g_cfg.antiVoid);
-    if (g_cfg.antiVoid)
-        ImGui::SliderFloat("Fall distance", &g_cfg.antiVoidDist, 10.f, 120.f, "%.0f studs");
-    ImGui::TextDisabled("Teleports you back up if you fall too far");
-    ImGui::Separator();
-    ImGui::TextDisabled("Coming soon");
-    ImGui::BeginDisabled();
-    static bool dummyToggles[4] = {};
-    ImGui::Checkbox("Anti-fall", &dummyToggles[0]);
-    ImGui::Checkbox("No-slow", &dummyToggles[1]);
-    ImGui::Checkbox("Fast break", &dummyToggles[2]);
-    ImGui::Checkbox("Auto bridge", &dummyToggles[3]);
-    ImGui::EndDisabled();
-}
-
-static void CardStatus()
-{
-    ImGui::Text("Roblox PID: %lu", g_mem.pid);
-    ImGui::Text("PlaceId: %llu", (unsigned long long)g_lastPlaceId);
-    ImGui::Text("BedWars: %s", g_isBedWars == 1 ? "yes" : (g_isBedWars == 0 ? "NO (combat off)" : "unknown"));
-    ImGui::Text("Offsets: %s", offsets::Ready() ? offsets::ClientVersion().c_str() : "fetching...");
-    // kit attribute diagnostic - shows the raw PlayingAsKits value so we
-    // can tell a broken attribute read from a kit-name mismatch
-    {
-        static DWORD attrDiagAt = 0;
-        static std::string attrDiag;
-        if (GetTickCount() >= attrDiagAt && sdk::Get().localPlayer)
-        {
-            attrDiagAt = GetTickCount() + 1000;
-            Instance lp(sdk::Get().localPlayer);
-            auto attrs = lp.GetAttributes(false);
-            attrDiag.clear();
-            for (auto& [k, v] : attrs)
-            {
-                std::string lk = ToLower(k);
-                if (lk.find("kit") != std::string::npos)
-                { attrDiag = k + " = " + v; break; }
-            }
-            char tmp[32]; snprintf(tmp, sizeof(tmp), " (%zu attrs)", attrs.size());
-            attrDiag = attrDiag.empty()
-                ? std::string("none") + tmp
-                : attrDiag + tmp;
-        }
-        ImGui::Text("Kit attr: %s", attrDiag.c_str());
-    }
-}
-
-static void CardDanger()
-{
-    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.6f, 0.1f, 0.1f, 1.f));
-    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.8f, 0.15f, 0.15f, 1.f));
-    if (ImGui::Button("DESTROY / UNLOAD", { -1, 30 }))
-        g_running = false;
-    ImGui::PopStyleColor(2);
+    static const char* shortModes[] = { "Hold", "Toggle", "Always" };
+    ImGui::SetNextItemWidth(100.f);
+    ImGui::Combo("##mode", mode, shortModes, 3);
 }
 
 // ---------------- tabs ----------------
 
-static void MenuCombat()
+static void TabESP()
 {
-    ColsBegin();
-    CardBegin("##c_aim", "Aim Assist"); MenuAim(); CardEnd();
-    CardBegin("##c_hitbox", "Hitboxes"); CardHitboxExpander(); CardEnd();
-    ColsMid();
-    CardBegin("##c_hbesp", "Hitbox ESP"); CardHitboxEsp(); CardEnd();
-    CardBegin("##c_hitfix", "Hit Fix"); CardHitFix(); CardEnd();
-    CardBegin("##c_reach", "Reach"); CardReach(); CardEnd();
-    ColsEnd();
-}
-
-static void MenuVisualsTab()
-{
-    ColsBegin();
-    CardBegin("##v_esp", "Player ESP"); CardPlayerEsp(); CardEnd();
-    ColsMid();
-    CardBegin("##v_world", "World ESP"); CardWorldEsp(); CardEnd();
-    ColsEnd();
-}
-
-static void MenuMiscTab()
-{
-    ColsBegin();
-    CardBegin("##m_world", "World"); CardWorld(); CardEnd();
-    CardBegin("##m_move", "Movement"); CardMovement(); CardEnd();
-    CardBegin("##m_status", "Status"); CardStatus(); CardEnd();
-    ColsMid();
-    CardBegin("##m_keys", "Keybinds"); RebindButton("Menu", &g_cfg.menuKey); ImGui::TextDisabled("INSERT still toggles this menu"); CardEnd();
-    CardBegin("##m_danger", "Danger Zone"); CardDanger(); CardEnd();
-    ColsEnd();
-}
-
-static void MenuSettings()
-{
-    ColsBegin();
-    CardBegin("##s_ui", "Interface");
-    ImGui::SliderFloat("GUI scale", &g_cfg.uiScale, 0.6f, 1.6f, "%.2fx");
-    const char* themes[] = { "Midnight", "Incognito", "Neon", "Light", "Vape", "NYX" };
-    if (ImGui::Combo("Theme", &g_cfg.uiTheme, themes, 6)) config::Save();
-    ImGui::ColorEdit3("Accent", g_cfg.accent, ImGuiColorEditFlags_NoInputs);
-    CardEnd();
-    CardBegin("##s_reset", "Reset");
-    ImGui::TextDisabled("Restore every setting to defaults");
-    if (ImGui::Button("Reset settings", { -1, 30 }))
+    Toggle("Box ESP", &g_cfg.espBox);
+    if (g_cfg.espBox)
     {
-        g_cfg = Settings{};
-        config::Save();
+        ImGui::SameLine(0, 14);
+        ColorChip(IM_COL32(255, 80, 80, 255), "enemy");
+        ImGui::SameLine(0, 10);
+        ColorChip(IM_COL32(80, 200, 120, 255), "team");
     }
-    CardEnd();
-    ColsMid();
-    CardBegin("##s_cfg", "Configs");
-    static char cfgName[64] = "default";
-    ImGui::InputText("Name", cfgName, sizeof(cfgName));
-    if (ImGui::Button("Save", { 80, 0 }))
+    Toggle("Name ESP", &g_cfg.espName);
+    Toggle("Distance ESP", &g_cfg.espDistance);
+    Toggle("Health bar", &g_cfg.espHealth);
+    Toggle("Snaplines", &g_cfg.espSnaplines);
+    Toggle("Team check", &g_cfg.espTeamCheck);
+    Toggle("Kit ESP", &g_cfg.espKit);
+    Toggle("Hitbox ESP", &g_cfg.espHitbox);
+    if (g_cfg.espHitbox)
     {
-        char p[MAX_PATH]; snprintf(p, sizeof(p), "config\\%s.cfg", cfgName);
-        config::Save(p); config::Save();
+        ImGui::Indent(20.f);
+        ImGui::SliderFloat("Distance##hb", &g_cfg.espHitboxDist, 25.f, 500.f, "%.0f studs");
+        const char* hcols[] = { "Red", "Accent", "White" };
+        ImGui::Combo("Color##hb", &g_cfg.espHitboxColor, hcols, 3);
+        ImGui::Unindent(20.f);
     }
+    Toggle("Object ESP", &g_cfg.objEsp);
+    if (g_cfg.objEsp)
+    {
+        ImGui::Indent(20.f);
+        ImGui::SliderFloat("Distance##obj", &g_cfg.objEspDist, 25.f, 1000.f, "%.0f studs");
+        ImGui::Unindent(20.f);
+    }
+    ImGui::Spacing();
+    SectionHeader("EXTRA");
+    Toggle("Show teammates", &g_cfg.espShowTeammates);
+    Toggle("Visible only", &g_cfg.espVisCheck);
+    Toggle("Vis rays", &g_cfg.espVisRay);
+    Toggle("Chams", &g_cfg.espChams);
+    Toggle("Skeleton", &g_cfg.espSkeleton);
+}
+
+static void TabAimbot()
+{
+    Toggle("Aimbot enabled", &g_cfg.aimbotEnabled);
+    ImGui::SameLine(0, 10);
+    KeySelect("Key", &g_cfg.aimbotKey);
+    ImGui::SameLine(0, 10);
+    ImGui::TextDisabled("mode");
+    ImGui::SameLine(0, 4);
+    ModeCombo(&g_cfg.aimbotMode);
+    if (g_cfg.aimbotMode == 1)
+        ImGui::TextDisabled("Press %s to toggle", VkName(g_cfg.aimbotKey));
+
+    Toggle("Use FOV", &g_cfg.aimbotUseFov);
+    if (g_cfg.aimbotUseFov)
+    {
+        ImGui::Indent(20.f);
+        ImGui::SliderFloat("FOV", &g_cfg.aimbotFov, 10.f, 360.f, "%.0f px");
+        ImGui::Unindent(20.f);
+    }
+    Toggle("Draw FOV", &g_cfg.aimbotDrawFov);
+    if (g_cfg.aimbotDrawFov)
+    {
+        ImGui::Indent(20.f);
+        const char* fcols[] = { "White", "Black" };
+        ImGui::Combo("FOV color", &g_cfg.aimbotFovColor, fcols, 2);
+        ImGui::Unindent(20.f);
+    }
+
+    Toggle("Smoothing", &g_cfg.aimbotSmoothing);
+    ImGui::Indent(20.f);
+    ImGui::SliderFloat("Smooth X", &g_cfg.aimbotSmoothX, 0.f, 1.f, "%.2f");
+    ImGui::SliderFloat("Aim speed", &g_cfg.aimbotSpeed, 0.1f, 3.f, "%.1fx");
+    ImGui::SliderFloat("Smooth Y", &g_cfg.aimbotSmoothY, 0.f, 1.f, "%.2f");
+    ImGui::Unindent(20.f);
+
+    Toggle("Shake", &g_cfg.aimbotShake);
+    if (g_cfg.aimbotShake)
+    {
+        ImGui::Indent(20.f);
+        ImGui::SliderFloat("Shake X", &g_cfg.aimbotShakeX, 0.f, 20.f, "%.1f px");
+        ImGui::SliderFloat("Shake Y", &g_cfg.aimbotShakeY, 0.f, 20.f, "%.1f px");
+        ImGui::Unindent(20.f);
+    }
+
+    Toggle("Prediction lead", &g_cfg.aimbotPrediction);
+    if (g_cfg.aimbotPrediction)
+    {
+        ImGui::Indent(20.f);
+        ImGui::SliderFloat("Lead (ms)", &g_cfg.aimbotPredMs, 0.f, 500.f, "%.0f ms");
+        ImGui::Unindent(20.f);
+    }
+    Toggle("Wall check", &g_cfg.aimbotWallCheck);
+
+    ImGui::TextDisabled("Priority");
     ImGui::SameLine();
-    if (ImGui::Button("Load", { 80, 0 }))
+    const char* sorts[] = { "Crosshair", "Nearest", "Lowest HP", "None" };
+    ImGui::SetNextItemWidth(-1.f);
+    ImGui::Combo("##prio", &g_cfg.aimbotSort, sorts, 4);
+    ImGui::SliderFloat("Range", &g_cfg.aimbotRange, 5.f, 150.f, "%.0f studs");
+
+    ImGui::Spacing();
+    Toggle("Team check", &g_cfg.aimbotTeamCheck);
+    Toggle("Knock check", &g_cfg.aimbotKnockCheck);
+    Toggle("Health check", &g_cfg.aimbotHealthCheck);
+    Toggle("Range check", &g_cfg.aimbotRangeCheck);
+
+    ImGui::Spacing();
+    SectionHeader("EXTRA");
+    Toggle("Humanized aim", &g_cfg.aimbotHuman);
+    Toggle("Raycast debug", &g_cfg.aimbotRaycast);
+    Toggle("Trigger assist", &g_cfg.triggerAssist);
+    if (g_cfg.triggerAssist)
     {
-        char p[MAX_PATH]; snprintf(p, sizeof(p), "config\\%s.cfg", cfgName);
-        config::Load(p); config::Save();
+        ImGui::Indent(20.f);
+        Toggle("Trigger wall check", &g_cfg.triggerWall);
+        ImGui::Unindent(20.f);
     }
-    CardEnd();
-    ColsEnd();
+    Toggle("BedWars only", &g_cfg.bedwarsOnly);
 }
 
-static void MenuAbout()
+static void TabHitbox()
 {
-    ImGui::PushStyleColor(ImGuiCol_Text, AccColor());
-    ImGui::SetWindowFontScale(1.6f);
-    ImGui::TextUnformatted("NYX");
-    ImGui::SetWindowFontScale(1.0f);
-    ImGui::PopStyleColor();
-    ImGui::TextDisabled("BEDWARS EDITION");
+    Toggle("Hitbox expander", &g_cfg.hitboxEnabled);
+    ImGui::SameLine(0, 10);
+    KeySelect("Key", &g_cfg.hitboxKey);
+    ImGui::SameLine(0, 10);
+    ImGui::TextDisabled("mode");
+    ImGui::SameLine(0, 4);
+    ModeCombo(&g_cfg.hitboxMode);
+
+    ImGui::SliderFloat("Multiplier", &g_cfg.hitboxMult, 1.f, 6.f, "%.1fx");
+    ImGui::SliderFloat("Max studs", &g_cfg.hitboxMaxStuds, 0.f, 30.f, "%.1f");
+
+    Toggle("Hit fix", &g_cfg.hitfixEnabled);
+    if (g_cfg.hitfixEnabled)
+    {
+        ImGui::Indent(20.f);
+        ImGui::SliderFloat("Freeze ms", &g_cfg.hitfixMs, 40.f, 200.f, "%.0f ms");
+        ImGui::TextDisabled("Vel: %.1f, %.1f, %.1f", g_moveVel.x, g_moveVel.y, g_moveVel.z);
+        ImGui::Unindent(20.f);
+    }
+
+    Toggle("Reach", &g_cfg.reachEnabled);
+    if (g_cfg.reachEnabled)
+    {
+        ImGui::Indent(20.f);
+        ImGui::SliderFloat("Reach studs", &g_cfg.reachStuds, 0.f, 12.f, "%.1f");
+        ImGui::Unindent(20.f);
+    }
+    Toggle("BedWars only", &g_cfg.bedwarsOnly);
+}
+
+static void TabMisc()
+{
+    Toggle("Anti-void", &g_cfg.antiVoid);
+    if (g_cfg.antiVoid)
+    {
+        ImGui::Indent(20.f);
+        ImGui::SliderFloat("Distance", &g_cfg.antiVoidDist, 10.f, 120.f, "%.0f studs");
+        ImGui::Unindent(20.f);
+    }
+    if (Toggle("Streamproof", &g_cfg.streamproof))
+        g_overlay.ApplyStreamproof();
+
     ImGui::Spacing();
-    ImGui::Separator();
+    SectionHeader("MOVEMENT");
+    Toggle("Speed", &g_cfg.moveSpeedOn);
+    if (g_cfg.moveSpeedOn)
+    {
+        ImGui::Indent(20.f);
+        ImGui::SliderFloat("Walkspeed", &g_cfg.moveSpeed, 16.f, 100.f, "%.0f");
+        ImGui::Unindent(20.f);
+    }
+    Toggle("Jump", &g_cfg.jumpPowerOn);
+    if (g_cfg.jumpPowerOn)
+    {
+        ImGui::Indent(20.f);
+        ImGui::SliderFloat("Jump power", &g_cfg.jumpPower, 0.f, 300.f, "%.0f");
+        ImGui::Unindent(20.f);
+    }
+    Toggle("Fly", &g_cfg.flyOn);
+    if (g_cfg.flyOn)
+    {
+        ImGui::Indent(20.f);
+        KeySelect("Fly key", &g_cfg.flyKey);
+        ImGui::SliderFloat("Fly speed", &g_cfg.flySpeed, 5.f, 200.f, "%.0f");
+        ImGui::Unindent(20.f);
+    }
+    Toggle("Spin", &g_cfg.spinOn);
+    if (g_cfg.spinOn)
+    {
+        ImGui::Indent(20.f);
+        KeySelect("Spin key", &g_cfg.spinKey);
+        ImGui::SliderFloat("Spin deg/s", &g_cfg.spinSpeed, 0.f, 2000.f, "%.0f");
+        ImGui::Unindent(20.f);
+    }
+    Toggle("Anti-AFK", &g_cfg.antiAfk);
+
     ImGui::Spacing();
-    ImGui::Text("Version: v%s", NYX_VERSION);
-    ImGui::Text("Developer: nyx");
-    ImGui::Text("Built with Dear ImGui + DX11");
+    SectionHeader("KEYBINDS");
+    KeySelect("Menu", &g_cfg.menuKey);
+    ImGui::TextDisabled("INSERT still toggles this menu");
+
     ImGui::Spacing();
-    ImGui::TextDisabled("External overlay - reads memory, draws on top.");
-    ImGui::TextDisabled("Not affiliated with Roblox Corporation.");
+    SectionHeader("STATUS");
+    ImGui::TextDisabled("PID %lu  placeId %llu", g_mem.pid, (unsigned long long)g_lastPlaceId);
+    ImGui::TextDisabled("Offsets: %s", offsets::Ready() ? offsets::ClientVersion().c_str() : "fetching...");
+    ImGui::TextDisabled("BedWars: %s", g_isBedWars == 1 ? "yes" : (g_isBedWars == 0 ? "NO" : "unknown"));
+
+    ImGui::Spacing();
+    ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.6f, 0.1f, 0.1f, 1.f));
+    ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.8f, 0.15f, 0.15f, 1.f));
+    if (ImGui::Button("DESTROY / UNLOAD", { -1, 26 }))
+        g_running = false;
+    ImGui::PopStyleColor(2);
+}
+
+static void TabConfig()
+{
+    ImGui::TextDisabled("Theme");
+    const char* themes[] = { "Midnight", "Incognito", "Neon", "Light", "Vape", "NYX", "IncognitoX" };
+    ImGui::SetNextItemWidth(-1.f);
+    if (ImGui::Combo("##theme", &g_cfg.uiTheme, themes, 7)) config::Save();
+
+    ImGui::Spacing();
+    ImGui::SliderFloat("Scale", &g_cfg.uiScale, 0.6f, 1.6f, "%.2fx");
+    ImGui::BeginDisabled(g_cfg.uiTheme == 6);
+    ImGui::ColorEdit3("Accent", g_cfg.accent, ImGuiColorEditFlags_NoInputs);
+    if (g_cfg.uiTheme == 6)
+        ImGui::TextDisabled("Fixed discord-blue accent for IncognitoX");
+    ImGui::EndDisabled();
+
+    ImGui::Spacing();
+    if (ImGui::Button("Save config", { -1, 28 })) config::Save();
+    if (ImGui::Button("Load config", { -1, 28 })) config::Load();
 }
 
 static void DrawMenu()
@@ -2699,8 +2816,8 @@ static void DrawMenu()
     // gui scale applies to the whole imgui context
     ImGui::GetIO().FontGlobalScale = g_cfg.uiScale;
 
-    ImGui::SetNextWindowSize({ 780, 560 }, ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSizeConstraints({ 680, 460 }, { 1600, 1100 });
+    ImGui::SetNextWindowSize({ 520, 420 }, ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints({ 420, 320 }, { 900, 800 });
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
     if (!ImGui::Begin("##nyx", nullptr,
         ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoTitleBar |
@@ -2709,79 +2826,187 @@ static void DrawMenu()
         ImGui::End(); ImGui::PopStyleVar(); return;
     }
 
-    // ---- custom title bar: drag handle + minimize/close ----
-    static bool minimized = false;
+    ImVec2 wp = ImGui::GetWindowPos();
+    float ww = ImGui::GetWindowWidth();
+    ImDrawList* wdl = ImGui::GetWindowDrawList();
+
+    // ---- custom header: drag handle + title + streamproof + close ----
     {
-        ImVec2 wp = ImGui::GetWindowPos();
-        float ww = ImGui::GetWindowWidth();
         ImGui::SetCursorScreenPos(wp);
-        ImGui::InvisibleButton("##titledrag", { ww - 70.f, 46.f });
+        ImGui::InvisibleButton("##titledrag", { ww - 34.f, 42.f });
         if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left))
         {
             ImVec2 d = ImGui::GetIO().MouseDelta;
             ImGui::SetWindowPos({ wp.x + d.x, wp.y + d.y });
         }
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        ImVec2 ts = ImGui::CalcTextSize("NYX");
-        dl->AddText({ wp.x + 16, wp.y + 8 },
-            IM_COL32((int)(g_cfg.accent[0] * 255), (int)(g_cfg.accent[1] * 255), (int)(g_cfg.accent[2] * 255), 255), "NYX");
-        ImVec2 bs = ImGui::CalcTextSize("BEDWARS");
-        dl->AddText({ wp.x + 16 + ts.x + 8, wp.y + 14 },
-            IM_COL32(140, 140, 155, 255), "BEDWARS");
-        (void)bs;
-
-        ImGui::SetCursorScreenPos({ wp.x + ww - 64, wp.y + 10 });
+        float tx = wp.x + 14.f, ty = wp.y + 12.f;
+        wdl->AddText({ tx, ty }, AccentU32(), "NYX");
+        ImVec2 nv = ImGui::CalcTextSize("NYX");
+        char ver[24]; snprintf(ver, sizeof(ver), " v%s", NYX_VERSION);
+        wdl->AddText({ tx + nv.x, ty + 1.f },
+            IM_COL32(155, 155, 165, 255), ver);
+        if (g_cfg.streamproof)
+        {
+            ImVec2 st = ImGui::CalcTextSize("STREAMPROOF");
+            float sx = wp.x + ww - 34.f - st.x - 10.f;
+            wdl->AddCircleFilled({ sx - 8.f, ty + ImGui::GetTextLineHeight() * 0.5f }, 3.5f,
+                IM_COL32(87, 242, 135, 255));
+            wdl->AddText({ sx, ty + 1.f }, IM_COL32(87, 242, 135, 200), "STREAMPROOF");
+        }
+        ImGui::SetCursorScreenPos({ wp.x + ww - 30.f, wp.y + 9.f });
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1, 1, 1, 0.12f));
-        if (ImGui::Button(minimized ? ">" : "_", { 26, 24 })) minimized = !minimized;
-        ImGui::SameLine();
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.8f, 0.15f, 0.15f, 0.8f));
-        if (ImGui::Button("X", { 26, 24 })) g_cfg.menuVisible = false;
-        ImGui::PopStyleColor(3);
-        ImGui::SetCursorScreenPos({ wp.x, wp.y + 46 });
-        dl->AddLine({ wp.x, wp.y + 46 }, { wp.x + ww, wp.y + 46 },
-            IM_COL32((int)(g_cfg.accent[0] * 120), (int)(g_cfg.accent[1] * 120), (int)(g_cfg.accent[2] * 120), 255));
+        if (ImGui::Button("X", { 24, 24 })) g_cfg.menuVisible = false;
+        ImGui::PopStyleColor(2);
+        ImGui::SetCursorScreenPos({ wp.x, wp.y + 42.f });
+        wdl->AddLine({ wp.x, wp.y + 42.f }, { wp.x + ww, wp.y + 42.f },
+            IM_COL32(43, 43, 43, 255));
     }
 
-    if (!minimized)
+    // ---- tab bar (28px, accent underline on active) ----
+    static int tab = 0;
     {
-        // ---- sidebar ----
-        ImGui::BeginChild("##side", { 150, 0 }, false);
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 8);
-        static int tab = 0;
-        const char* tabs[] = { "Combat", "Visuals", "Misc", "Settings", "About" };
+        ImGui::SetCursorScreenPos({ wp.x, wp.y + 43.f });
+        const char* tabs[] = { "ESP", "AIMBOT", "HITBOX", "MISC", "CONFIG" };
+        float tw = (ww - 16.f) / 5.f;
         for (int i = 0; i < 5; i++)
         {
+            if (i) ImGui::SameLine(0, 0);
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1, 1, 1, 0.07f));
             if (tab == i)
-            {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(
-                    g_cfg.accent[0] * 0.30f, g_cfg.accent[1] * 0.30f, g_cfg.accent[2] * 0.30f, 1.f));
-                ImGui::PushStyleColor(ImGuiCol_Text, AccColor());
-            }
-            if (ImGui::Button(tabs[i], { -1, 36 })) tab = i;
-            if (tab == i) { ImGui::PopStyleColor(2); }
-            ImGui::Spacing();
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 1, 1, 1));
+            else
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.61f, 0.61f, 0.61f, 1));
+            if (ImGui::Button(tabs[i], { tw, 28.f })) tab = i;
+            ImGui::PopStyleColor(3);
+            if (tab == i)
+                wdl->AddRectFilled({ wp.x + 8.f + i * tw, wp.y + 71.f },
+                    { wp.x + 8.f + i * tw + tw, wp.y + 73.f }, AccentU32());
         }
-        // version at sidebar bottom
-        float sy = ImGui::GetWindowHeight() - 34;
-        ImGui::SetCursorPosY(sy);
-        ImGui::TextDisabled("v%s", NYX_VERSION);
-        ImGui::EndChild();
+        ImGui::SetCursorScreenPos({ wp.x, wp.y + 74.f });
+        wdl->AddLine({ wp.x, wp.y + 74.f }, { wp.x + ww, wp.y + 74.f },
+            IM_COL32(43, 43, 43, 255));
+    }
 
-        ImGui::SameLine();
-        ImGui::BeginChild("##content", { 0, 0 }, true);
-        switch (tab)
-        {
-        case 0: MenuCombat(); break;
-        case 1: MenuVisualsTab(); break;
-        case 2: MenuMiscTab(); break;
-        case 3: MenuSettings(); break;
-        case 4: MenuAbout(); break;
-        }
-        ImGui::EndChild();
+    // ---- tab body (scrollable) ----
+    ImGui::SetCursorScreenPos({ wp.x, wp.y + 75.f });
+    ImGui::BeginChild("##body", { ww, ImGui::GetWindowHeight() - 75.f - 30.f }, false);
+    ImGui::SetCursorPos({ 14.f, 10.f });
+    ImGui::BeginChild("##bodyscroll", { ww - 28.f, 0 }, false,
+        ImGuiWindowFlags_AlwaysUseWindowPadding);
+    ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x);
+    switch (tab)
+    {
+    case 0: TabESP(); break;
+    case 1: TabAimbot(); break;
+    case 2: TabHitbox(); break;
+    case 3: TabMisc(); break;
+    case 4: TabConfig(); break;
+    }
+    ImGui::PopTextWrapPos();
+    ImGui::EndChild();
+    ImGui::EndChild();
+
+    // ---- status bar ----
+    {
+        ImVec2 sp = ImGui::GetWindowPos();
+        float sh = ImGui::GetWindowHeight();
+        ImVec2 cur = ImGui::GetCursorScreenPos();
+        (void)cur;
+        float y = sp.y + sh - 30.f;
+        wdl->AddLine({ sp.x, y }, { sp.x + ww, y }, IM_COL32(43, 43, 43, 255));
+        ImGui::SetCursorScreenPos({ sp.x + 14.f, y + 7.f });
+        ImU32 dot = g_mem.IsAttached() ? IM_COL32(87, 242, 135, 255) : IM_COL32(237, 66, 69, 255);
+        wdl->AddCircleFilled({ sp.x + 18.f, y + 11.f }, 3.5f, dot);
+        ImGui::SetCursorScreenPos({ sp.x + 26.f, y + 6.f });
+        char st[160];
+        snprintf(st, sizeof(st), "%s | placeId: %llu | aimbot: %s hitbox: %s",
+            g_mem.IsAttached() ? "ATTACHED" : "DETACHED",
+            (unsigned long long)g_lastPlaceId,
+            g_aimbotActive ? "ON" : "off",
+            g_hitboxActive ? "ON" : "off");
+        ImGui::TextDisabled("%s", st);
     }
     ImGui::End();
     ImGui::PopStyleVar();
+}
+
+// ---------------- on-screen status strip ----------------
+// compact always-on overlay in the top-right of the roblox client -
+// outside the menu window so feature state is visible at a glance
+
+static bool ObsRunning()
+{
+    static DWORD lastCheck = 0;
+    static bool running = false;
+    DWORD now = GetTickCount();
+    if (now - lastCheck < 2000) return running;
+    lastCheck = now;
+    running = false;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return false;
+    PROCESSENTRY32W pe{ sizeof(pe) };
+    if (Process32FirstW(snap, &pe))
+    {
+        do {
+            if (_wcsicmp(pe.szExeFile, L"obs64.exe") == 0 ||
+                _wcsicmp(pe.szExeFile, L"obs32.exe") == 0)
+            { running = true; break; }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    return running;
+}
+
+static void DrawStatusOverlay(ImDrawList* dl)
+{
+    if (!g_mem.IsAttached()) return;
+    // streamproof hides us from capture anyway, but skip drawing when an
+    // obs process is actually present so nothing can leak through a
+    // capture path that ignores the affinity flag
+    if (g_cfg.streamproof && ObsRunning()) return;
+
+    float rx = (float)g_width - 10.f, ry = 10.f;
+    HWND rbx = FindWindowW(nullptr, L"Roblox");
+    if (rbx)
+    {
+        RECT rc{}; POINT pt{};
+        if (GetClientRect(rbx, &rc) && ClientToScreen(rbx, &pt))
+        { rx = pt.x + (float)(rc.right - rc.left) - 10.f; ry = (float)pt.y + 10.f; }
+    }
+
+    ImFont* font = ImGui::GetFont();
+    const float fs = 11.f;
+    struct Seg { const char* s; ImU32 c; };
+    char aim[16], hbx[16];
+    snprintf(aim, sizeof(aim), "aim:%s", g_aimbotActive ? "ON" : "off");
+    snprintf(hbx, sizeof(hbx), " hbx:%s", g_hitboxActive ? "ON" : "off");
+    Seg segs[] = {
+        { "NYX v", IM_COL32(242, 242, 242, 255) },
+        { NYX_VERSION, IM_COL32(155, 155, 165, 255) },
+        { "  ", IM_COL32(242, 242, 242, 255) },
+        { "ATTACHED", IM_COL32(87, 242, 135, 255) },
+        { "  ", IM_COL32(242, 242, 242, 255) },
+        { aim, g_aimbotActive ? IM_COL32(87, 242, 135, 255) : IM_COL32(237, 66, 69, 255) },
+        { hbx, g_hitboxActive ? IM_COL32(87, 242, 135, 255) : IM_COL32(237, 66, 69, 255) },
+    };
+    float totalW = 0.f, maxH = 0.f;
+    for (auto& s : segs)
+    {
+        ImVec2 sz = font->CalcTextSizeA(fs, FLT_MAX, 0.f, s.s);
+        totalW += sz.x; if (sz.y > maxH) maxH = sz.y;
+    }
+    float pad = 8.f, h = maxH + pad;
+    float x0 = rx - totalW - pad * 2.f, y0 = ry;
+    dl->AddRectFilled({ x0, y0 }, { x0 + totalW + pad * 2.f, y0 + h },
+        IM_COL32(13, 13, 13, 204), 4.f);
+    float cx = x0 + pad;
+    for (auto& s : segs)
+    {
+        dl->AddText(font, fs, { cx, y0 + pad * 0.5f }, s.c, s.s);
+        cx += font->CalcTextSizeA(fs, FLT_MAX, 0.f, s.s).x;
+    }
 }
 
 // ---------------- wndproc / dx11 ----------------
@@ -2900,6 +3125,18 @@ void Overlay::Run()
         if (!g_running) break;
 
         if (key_down(VK_END)) { g_running = false; break; }
+
+        // frame dt for dt-based aimbot smoothing + shake oscillator
+        {
+            static LARGE_INTEGER prev{};
+            LARGE_INTEGER now, freq;
+            QueryPerformanceCounter(&now);
+            QueryPerformanceFrequency(&freq);
+            if (prev.QuadPart == 0) prev = now;
+            g_frameDt = (float)((now.QuadPart - prev.QuadPart) / (double)freq.QuadPart);
+            prev = now;
+            g_shakeTimer += g_frameDt;
+        }
 
         // re-assert streamproof periodically - some capture/driver
         // combos reset the affinity and it never retries otherwise
@@ -3038,6 +3275,7 @@ void Overlay::Run()
 
         ImDrawList* bg = ImGui::GetBackgroundDrawList();
         if (g_mem.IsAttached() && focused) { DrawEsp(bg); DrawObjEsp(bg); DrawHitboxEsp(bg); DrawSkeletonEsp(bg); }
+        if (g_mem.IsAttached()) DrawStatusOverlay(bg);
         // feature status line - shows what's actually armed right now so
         // there's no guessing whether a toggle/key actually engaged
         {
