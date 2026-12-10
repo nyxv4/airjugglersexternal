@@ -20,6 +20,7 @@
 #include <chrono>
 #include <mutex>
 #include <algorithm>
+#include <regex>
 #include <cfloat>
 #include <TlHelp32.h>
 #include <cstdarg>
@@ -3262,28 +3263,45 @@ void Overlay::Run()
         }
         prevMenuKey = menuKey; prevIns = insKey;
 
+        // offsets fetch on its own cadence - runs attached or not, since a
+        // client-version hint set on attach can invalidate a loaded dump
+        static DWORD lastFetch = 0;
+        if (!offsets::Ready() && GetTickCount() - lastFetch > 15000)
+        {
+            lastFetch = GetTickCount();
+            bool ok = offsets::Fetch();
+            Log("[nyx] offsets fetch: %s", ok ? "ok" : "FAILED");
+        }
+
         // auto-attach
         static DWORD lastTry = 0;
         if (!g_mem.IsAttached() && GetTickCount() - lastTry > 1000)
         {
             lastTry = GetTickCount();
-            // offsets fetch gets its own slower cadence - a dead host used
-            // to block the render thread on every 1s attach retry
-            static DWORD lastFetch = 0;
-            if (!offsets::Ready() && GetTickCount() - lastFetch > 15000)
-            {
-                lastFetch = GetTickCount();
-                bool ok = offsets::Fetch();
-                Log("[nyx] offsets fetch: %s", ok ? "ok" : "FAILED");
-            }
             if (g_mem.Attach(L"RobloxPlayerBeta.exe") || g_mem.Attach(L"RobloxPlayer.exe"))
             {
                 Log("[nyx] attached pid=%lu base=0x%llx", g_mem.pid, (unsigned long long)g_mem.base);
+                // fishstrap/bloxstrap pin channels: the exe sits in
+                // Versions\version-<hash>\ so the folder name is the exact
+                // client build - fetch matching offsets, not LIVE's
+                {
+                    std::string ips;
+                    for (wchar_t c : g_mem.imagePath) ips += c < 128 ? (char)c : '?';
+                    std::smatch vm;
+                    static const std::regex vre(R"rx(version-[0-9a-fA-F]+)rx");
+                    if (std::regex_search(ips, vm, vre))
+                    {
+                        offsets::SetClientVersionHint(vm[0].str());
+                        Log("[nyx] client build %s", vm[0].str().c_str());
+                    }
+                }
+                if (!offsets::Ready()) offsets::Fetch();
                 bool r = sdk::Resolve();
                 auto& w = sdk::Get();
-                Log("[nyx] resolve=%d ve=0x%llx dm=0x%llx ws=0x%llx pl=0x%llx lp=0x%llx",
+                Log("[nyx] resolve=%d ve=0x%llx dm=0x%llx ws=0x%llx pl=0x%llx lp=0x%llx offsets=%s",
                     (int)r, (unsigned long long)w.visualEngine, (unsigned long long)w.dataModel,
-                    (unsigned long long)w.workspace, (unsigned long long)w.players, (unsigned long long)w.localPlayer);
+                    (unsigned long long)w.workspace, (unsigned long long)w.players,
+                    (unsigned long long)w.localPlayer, offsets::ClientVersion().c_str());
             }
         }
         else if (g_mem.IsAttached())

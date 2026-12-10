@@ -25,6 +25,14 @@ bool Memory::Attach(const wchar_t* processName)
     hProcess = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION, FALSE, pid);
     if (!hProcess) return false;
 
+    // exe path carries the client build for fishstrap/bloxstrap installs
+    // (...\Versions\version-<hash>\RobloxPlayerBeta.exe)
+    imagePath.clear();
+    {
+        wchar_t img[MAX_PATH * 2]; DWORD n = (DWORD)(sizeof(img) / sizeof(img[0]));
+        if (QueryFullProcessImageNameW(hProcess, 0, img, &n)) imagePath.assign(img, n);
+    }
+
     // module base
     HANDLE msnap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
     if (msnap != INVALID_HANDLE_VALUE)
@@ -49,7 +57,7 @@ bool Memory::Attach(const wchar_t* processName)
 void Memory::Detach()
 {
     if (hProcess) { CloseHandle(hProcess); hProcess = nullptr; }
-    pid = 0; base = 0; moduleSize = 0;
+    pid = 0; base = 0; moduleSize = 0; imagePath.clear();
 }
 
 std::string Memory::ReadString(uintptr_t address, size_t maxLen) const

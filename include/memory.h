@@ -11,6 +11,7 @@ public:
     DWORD pid = 0;
     uintptr_t base = 0;
     uintptr_t moduleSize = 0;
+    std::wstring imagePath; // full exe path - bootstrappers encode the channel version in it
 
     bool Attach(const wchar_t* processName);
     void Detach();

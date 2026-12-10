@@ -8,6 +8,9 @@
 namespace offsets
 {
     bool Fetch();
+    // tell the fetcher which build the attached client actually is
+    // (fishstrap/bloxstrap can pin non-LIVE channels)
+    void SetClientVersionHint(const std::string& v);
     uintptr_t Get(const char* cls, const char* field);
     bool Ready();
     const std::string& ClientVersion();

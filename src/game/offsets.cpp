@@ -63,7 +63,22 @@ namespace offsets
         return true;
     }
 
-    static bool tryData(const std::string& data)
+    static std::string clientHint; // version-xxx of the attached client, if known
+
+    void SetClientVersionHint(const std::string& v)
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (v == clientHint) return;
+        clientHint = v;
+        // a dump for a different build is already loaded - drop it so the
+        // next fetch resolves the attached client's actual version
+        if (ready && !v.empty() && version != v)
+        {
+            ready = false; table.clear(); version = "unknown";
+        }
+    }
+
+    static bool tryData(const std::string& data, const std::string& want = "")
     {
         if (data.empty() || data.size() < 1024) return false;
         if (data.find("class VisualEngine") == std::string::npos) return false;
@@ -71,6 +86,9 @@ namespace offsets
         std::string candVer = version;
         parseInto(cand, candVer, data);
         if (!essentialsPresent(cand)) return false;
+        // when the client build is known, a dump for any other version is
+        // worse than none - wrong offsets are what silently break everything
+        if (!want.empty() && candVer != want) return false;
         table = std::move(cand);
         version = candVer;
         ready = true;
@@ -87,6 +105,7 @@ namespace offsets
         if (ready) return true;
 
         // 1) disk cache from the last successful fetch - instant, offline-safe
+        //    (gated to the client build when a hint is set)
         {
             std::ifstream f(kCachePath);
             if (f)
@@ -94,8 +113,21 @@ namespace offsets
                 std::ostringstream ss;
                 ss << f.rdbuf();
                 std::string cached = ss.str();
-                if (tryData(cached)) return true;
+                if (tryData(cached, clientHint)) return true;
             }
+        }
+
+        // bootstrapper-pinned channels run a different build than LIVE - when
+        // the client's version is known, only exact-match dumps are usable
+        if (!clientHint.empty())
+        {
+            const std::string& v = clientHint;
+            if (tryData(http::Get("https://rbxoffsets.com/api/v1/windows/offsets/" + v + "/final/offsets.cs"), v)) return true;
+            if (tryData(http::Get("https://offsets.imtheo.lol/" + v + "/offsets.cs"), v)) return true;
+            if (tryData(http::Get("https://offsets.imtheo.lol/" + v + "/offsets.hpp"), v)) return true;
+            if (tryData(http::Get("https://offsets.imtheo.lol/" + v + "/Offsets.cs"), v)) return true;
+            if (tryData(http::Get("https://raw.githubusercontent.com/nyxv4/airjugglersexternal/main/Offsets.cs"), v)) return true;
+            return false;
         }
 
         // 2) theo's dumper (primary)
