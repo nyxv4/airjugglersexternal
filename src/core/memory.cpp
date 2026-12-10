@@ -54,15 +54,16 @@ void Memory::Detach()
 
 std::string Memory::ReadString(uintptr_t address, size_t maxLen) const
 {
-    std::string out;
-    out.reserve(64);
-    for (size_t i = 0; i < maxLen; i++)
-    {
-        char c = Read<char>(address + i);
-        if (c == 0) break;
-        out += c;
-    }
-    return out;
+    if (address == 0 || maxLen == 0 || !hProcess) return "";
+    // one bounded read then scan locally - the old byte-at-a-time loop cost a
+    // ReadProcessMemory call per char, and GetName runs hundreds of times/frame
+    char buf[256];
+    size_t want = maxLen < sizeof(buf) - 1 ? maxLen : sizeof(buf) - 1;
+    SIZE_T got = 0;
+    if (!ReadProcessMemory(hProcess, (LPCVOID)address, buf, want, &got) || got == 0)
+        return "";
+    buf[got] = '\0';
+    return std::string(buf);
 }
 
 std::string Memory::ReadRobloxString(uintptr_t address) const

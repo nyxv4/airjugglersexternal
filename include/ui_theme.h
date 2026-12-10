@@ -18,6 +18,7 @@ struct NyxPalette {
     ImVec4 yellow;      // caution
     ImVec4 header;      // collapsible / tab header background
     ImVec4 headerHov;
+    ImVec4 sidebar{ 0.039f, 0.039f, 0.055f, 1.f }; // nav rail (default; Nyx palette overrides)
 };
 
 // ── Eight built-in palettes ───────────────────────────────────────────────
@@ -182,24 +183,36 @@ inline NyxPalette GetPalette(int theme) {
 
 // Call once after ImGui::CreateContext() and again when uiTheme changes.
 // p.bg alpha is overridden by g_cfg.uiOpacity at menu draw time.
+// Derive hover/active shades from an accent in HSV space (V shift), which
+// keeps saturation instead of greying out like per-channel +/- does.
+inline void DeriveAccent(const ImVec4& base, ImVec4& hov, ImVec4& act) {
+    float h, s, v;
+    ImGui::ColorConvertRGBtoHSV(base.x, base.y, base.z, h, s, v);
+    float hr, hg, hb;
+    ImGui::ColorConvertHSVtoRGB(h, s * 0.92f, v + (1.f - v) * 0.18f, hr, hg, hb);
+    hov = { hr, hg, hb, 1.f };
+    ImGui::ColorConvertHSVtoRGB(h, s, v * 0.8f, hr, hg, hb);
+    act = { hr, hg, hb, 1.f };
+}
+
 inline void ApplyNyxTheme(const NyxPalette& p) {
     ImGuiStyle& s = ImGui::GetStyle();
-    s.WindowRounding    = 8.f;
-    s.ChildRounding     = 6.f;
-    s.FrameRounding     = 4.f;
-    s.GrabRounding      = 4.f;
+    s.WindowRounding    = 10.f;
+    s.ChildRounding     = 8.f;
+    s.FrameRounding     = 5.f;
+    s.GrabRounding      = 5.f;
     s.TabRounding       = 4.f;
-    s.ScrollbarRounding = 4.f;
-    s.PopupRounding     = 4.f;
+    s.ScrollbarRounding = 6.f;
+    s.PopupRounding     = 6.f;
     s.WindowBorderSize  = 1.f;
     s.FrameBorderSize   = 0.f;
-    s.ItemSpacing       = {8.f, 6.f};
+    s.ItemSpacing       = {8.f, 7.f};
     s.ItemInnerSpacing  = {6.f, 4.f};
-    s.FramePadding      = {8.f, 4.f};
-    s.WindowPadding     = {12.f, 10.f};
-    s.IndentSpacing     = 18.f;
-    s.ScrollbarSize     = 10.f;
-    s.GrabMinSize       = 10.f;
+    s.FramePadding      = {10.f, 5.f};
+    s.WindowPadding     = {0.f, 0.f}; // menu draws its own padding (sidebar + content child)
+    s.IndentSpacing     = 14.f;
+    s.ScrollbarSize     = 8.f;
+    s.GrabMinSize       = 12.f;
     s.TabBarBorderSize  = 1.f;
 
     ImVec4* c = s.Colors;
@@ -223,8 +236,8 @@ inline void ApplyNyxTheme(const NyxPalette& p) {
     c[ImGuiCol_SliderGrab]           = p.accent;
     c[ImGuiCol_SliderGrabActive]     = p.accentAct;
     c[ImGuiCol_Button]               = p.bg3;
-    c[ImGuiCol_ButtonHovered]        = p.accentHov;
-    c[ImGuiCol_ButtonActive]         = p.accentAct;
+    c[ImGuiCol_ButtonHovered]        = p.headerHov; // a step up, not a full accent flood
+    c[ImGuiCol_ButtonActive]         = { p.accent.x, p.accent.y, p.accent.z, 0.85f };
     c[ImGuiCol_Header]               = p.header;
     c[ImGuiCol_HeaderHovered]        = p.headerHov;
     c[ImGuiCol_HeaderActive]         = p.accent;

@@ -245,9 +245,23 @@ namespace sdk
         if (!g_mem.IsAttached() || !offsets::Ready()) return false;
 
         uintptr_t ve = g_mem.ReadPtr(g_mem.base + OFF("VisualEngine", "Pointer"));
-        if (ve == 0) return false;
-        uintptr_t v1 = g_mem.ReadPtr(ve + OFF("VisualEngine", "FakeDataModel"));
-        uintptr_t dm = v1 ? g_mem.ReadPtr(v1 + OFF("FakeDataModel", "RealDataModel")) : 0;
+        uintptr_t dm = 0;
+        if (ve)
+        {
+            uintptr_t v1 = g_mem.ReadPtr(ve + OFF("VisualEngine", "FakeDataModel"));
+            dm = v1 ? g_mem.ReadPtr(v1 + OFF("FakeDataModel", "RealDataModel")) : 0;
+        }
+        if (dm == 0)
+        {
+            // Fallback chain: FakeDataModel global pointer -> RealDataModel.
+            // Works even when the VisualEngine pointer read is stale/garbage.
+            uintptr_t fdmPtr = OFF("FakeDataModel", "Pointer");
+            if (fdmPtr)
+            {
+                uintptr_t fdm = g_mem.ReadPtr(g_mem.base + fdmPtr);
+                dm = fdm ? g_mem.ReadPtr(fdm + OFF("FakeDataModel", "RealDataModel")) : 0;
+            }
+        }
         if (dm == 0) return false;
 
         Instance dmI(dm);
@@ -271,9 +285,31 @@ namespace sdk
         return out;
     }
 
+    // Locate the Roblox window by PID, not by title: the client window title is
+    // the experience name ("BedWars - Roblox", etc.), so FindWindow("Roblox")
+    // intermittently found nothing and WorldToScreen silently failed everywhere.
     static HWND FindRobloxWindow()
     {
-        return FindWindowW(nullptr, L"Roblox");
+        static HWND cached = nullptr;
+        static DWORD cachedPid = 0;
+        if (cached && IsWindow(cached) && cachedPid == g_mem.pid) return cached;
+
+        struct EnumCtx { DWORD pid; HWND best; long bestArea; };
+        EnumCtx ctx{ g_mem.pid, nullptr, 0 };
+        EnumWindows([](HWND hwnd, LPARAM lp) -> BOOL {
+            auto* c = (EnumCtx*)lp;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(hwnd, &pid);
+            if (pid != c->pid || !IsWindowVisible(hwnd)) return TRUE;
+            RECT rc{};
+            if (!GetClientRect(hwnd, &rc)) return TRUE;
+            long area = (rc.right - rc.left) * (rc.bottom - rc.top);
+            if (area > c->bestArea) { c->bestArea = area; c->best = hwnd; }
+            return TRUE;
+        }, (LPARAM)&ctx);
+        cached = ctx.best;
+        cachedPid = g_mem.pid;
+        return cached;
     }
 
     bool WorldToScreen(const Vec3& world, Vec2& out)

@@ -24,8 +24,12 @@ static std::unordered_map<std::string, std::string> read_kv(const char* path)
 static int toInt(const std::string& s, int def) { try { return std::stoi(s); } catch (...) { return def; } }
 static float toFloat(const std::string& s, float def) { try { return std::stof(s); } catch (...) { return def; } }
 
-void config::Load(const char* path)
+bool config::Load(const char* path)
 {
+    {
+        std::ifstream probe(path);
+        if (!probe) return false; // missing file: keep current settings untouched
+    }
     auto kv = read_kv(path);
     auto get = [&](const char* k, const char* def) {
         auto it = kv.find(k); return it == kv.end() ? std::string(def) : it->second;
@@ -45,7 +49,7 @@ void config::Load(const char* path)
     g_cfg.espSkeleton = get("esp_skeleton", "0") == "1";
     g_cfg.objEsp = get("obj_esp", "1") == "1";
     g_cfg.objEspDist = toFloat(get("obj_esp_dist", "250"), 250.f);
-    if (g_cfg.objEspDist < 25.f) g_cfg.objEspDist = 25.f;
+    if (g_cfg.objEspDist < 10.f) g_cfg.objEspDist = 10.f;
     if (g_cfg.objEspDist > 1000.f) g_cfg.objEspDist = 1000.f;
     g_cfg.espHitbox = get("esp_hitbox", "0") == "1";
     g_cfg.espHitboxDist = toFloat(get("esp_hitbox_dist", "200"), 200.f);
@@ -57,10 +61,10 @@ void config::Load(const char* path)
     g_cfg.aimbotMode = clampi(toInt(get("aimbot_mode", "1"), 1), 0, 2);
     g_cfg.aimbotFov = toFloat(get("aimbot_fov", "120"), 120.f);
     if (g_cfg.aimbotFov < 10.f) g_cfg.aimbotFov = 10.f;
-    if (g_cfg.aimbotFov > 360.f) g_cfg.aimbotFov = 360.f;
+    if (g_cfg.aimbotFov > 500.f) g_cfg.aimbotFov = 500.f;
     g_cfg.aimbotRange = toFloat(get("aimbot_range", "60"), 60.f);
     if (g_cfg.aimbotRange < 5.f) g_cfg.aimbotRange = 5.f;
-    if (g_cfg.aimbotRange > 150.f) g_cfg.aimbotRange = 150.f;
+    if (g_cfg.aimbotRange > 200.f) g_cfg.aimbotRange = 200.f;
     g_cfg.aimbotSmoothing = get("aimbot_smoothing", "1") == "1";
     g_cfg.aimbotUseFov = get("aimbot_usefov", "1") == "1";
     g_cfg.aimbotDrawFov = get("aimbot_drawfov", "0") == "1";
@@ -79,13 +83,13 @@ void config::Load(const char* path)
     g_cfg.aimbotShakeX = toFloat(get("aimbot_shake_x", "1.8"), 1.8f);
     g_cfg.aimbotShakeY = toFloat(get("aimbot_shake_y", "1.8"), 1.8f);
     if (g_cfg.aimbotShakeX < 0.f) g_cfg.aimbotShakeX = 0.f;
-    if (g_cfg.aimbotShakeX > 20.f) g_cfg.aimbotShakeX = 20.f;
+    if (g_cfg.aimbotShakeX > 10.f) g_cfg.aimbotShakeX = 10.f;
     if (g_cfg.aimbotShakeY < 0.f) g_cfg.aimbotShakeY = 0.f;
-    if (g_cfg.aimbotShakeY > 20.f) g_cfg.aimbotShakeY = 20.f;
+    if (g_cfg.aimbotShakeY > 10.f) g_cfg.aimbotShakeY = 10.f;
     g_cfg.aimbotPrediction = get("aimbot_prediction", "0") == "1";
     g_cfg.aimbotPredMs = toFloat(get("aimbot_pred_ms", "150"), 150.f);
     if (g_cfg.aimbotPredMs < 0.f) g_cfg.aimbotPredMs = 0.f;
-    if (g_cfg.aimbotPredMs > 500.f) g_cfg.aimbotPredMs = 500.f;
+    if (g_cfg.aimbotPredMs > 400.f) g_cfg.aimbotPredMs = 400.f;
     g_cfg.aimbotWallCheck = get("aimbot_wallcheck", "0") == "1";
     g_cfg.aimbotTeamCheck = get("aimbot_teamcheck", "1") == "1";
     g_cfg.aimbotKnockCheck = get("aimbot_knockcheck", "1") == "1";
@@ -96,10 +100,10 @@ void config::Load(const char* path)
     g_cfg.hitboxMode = clampi(toInt(get("hitbox_mode", "2"), 2), 0, 2);
     g_cfg.hitboxMult = toFloat(get("hitbox_mult", "2.5"), 2.5f);
     if (g_cfg.hitboxMult < 1.f) g_cfg.hitboxMult = 1.f;
-    if (g_cfg.hitboxMult > 6.f) g_cfg.hitboxMult = 6.f;
+    if (g_cfg.hitboxMult > 10.f) g_cfg.hitboxMult = 10.f;
     g_cfg.hitboxMaxStuds = toFloat(get("hitbox_max", "14.4"), 14.4f);
     if (g_cfg.hitboxMaxStuds < 0.f) g_cfg.hitboxMaxStuds = 0.f;
-    if (g_cfg.hitboxMaxStuds > 30.f) g_cfg.hitboxMaxStuds = 30.f;
+    if (g_cfg.hitboxMaxStuds > 50.f) g_cfg.hitboxMaxStuds = 50.f;
     g_cfg.hitfixEnabled = get("hitfix_enabled", "0") == "1";
     g_cfg.hitfixMs = toFloat(get("hitfix_ms", "100"), 100.f);
     if (g_cfg.hitfixMs < 40.f) g_cfg.hitfixMs = 40.f;
@@ -108,12 +112,12 @@ void config::Load(const char* path)
     g_cfg.bedwarsOnly = get("bedwars_only", "1") == "1";
     g_cfg.antiVoid = get("anti_void", "0") == "1";
     g_cfg.antiVoidDist = toFloat(get("anti_void_dist", "40"), 40.f);
-    if (g_cfg.antiVoidDist < 10.f) g_cfg.antiVoidDist = 10.f;
-    if (g_cfg.antiVoidDist > 120.f) g_cfg.antiVoidDist = 120.f;
+    if (g_cfg.antiVoidDist < 5.f) g_cfg.antiVoidDist = 5.f;
+    if (g_cfg.antiVoidDist > 200.f) g_cfg.antiVoidDist = 200.f;
     g_cfg.reachEnabled = get("reach_enabled", "0") == "1";
     g_cfg.reachStuds = toFloat(get("reach_studs", "4"), 4.f);
     if (g_cfg.reachStuds < 0.f) g_cfg.reachStuds = 0.f;
-    if (g_cfg.reachStuds > 12.f) g_cfg.reachStuds = 12.f;
+    if (g_cfg.reachStuds > 20.f) g_cfg.reachStuds = 20.f;
     g_cfg.streamproof = get("streamproof", "1") == "1";
     g_cfg.menuKey = toInt(get("menu_key", "161"), 161);
     g_cfg.uiTheme = clampi(toInt(get("ui_theme", "5"), 5), 0, 7);
@@ -123,8 +127,8 @@ void config::Load(const char* path)
     if (g_cfg.uiOpacity > 1.f) g_cfg.uiOpacity = 1.f;
     g_cfg.uiLayout = clampi(toInt(get("ui_layout", "1"), 1), 0, 1);
     g_cfg.uiScale = toFloat(get("ui_scale", "1"), 1.f);
-    if (g_cfg.uiScale < 0.6f) g_cfg.uiScale = 0.6f;
-    if (g_cfg.uiScale > 1.6f) g_cfg.uiScale = 1.6f;
+    if (g_cfg.uiScale < 0.85f) g_cfg.uiScale = 0.85f;
+    if (g_cfg.uiScale > 1.3f) g_cfg.uiScale = 1.3f;
     g_cfg.moveSpeedOn = get("move_speed_on", "0") == "1";
     g_cfg.moveSpeed = toFloat(get("move_speed", "24"), 24.f);
     if (g_cfg.moveSpeed < 16.f) g_cfg.moveSpeed = 16.f;
@@ -147,14 +151,20 @@ void config::Load(const char* path)
     g_cfg.aimbotSpeed = toFloat(get("aimbot_speed", "1"), 1.f);
     if (g_cfg.aimbotSpeed < 0.1f) g_cfg.aimbotSpeed = 0.1f;
     if (g_cfg.aimbotSpeed > 3.f) g_cfg.aimbotSpeed = 3.f;
+    g_cfg.accentOverride = get("accent_override", "0") == "1";
+    g_cfg.watermark = get("watermark", "1") == "1";
+    g_cfg.keybindList = get("keybind_list", "1") == "1";
     g_cfg.accent[0] = toFloat(get("accent_r", "0.55"), 0.55f);
     g_cfg.accent[1] = toFloat(get("accent_g", "0.30"), 0.30f);
     g_cfg.accent[2] = toFloat(get("accent_b", "0.95"), 0.95f);
+    return true;
 }
 
-void config::Save(const char* path)
+bool config::Save(const char* path)
 {
+    CreateDirectoryA("config", nullptr);
     std::ofstream f(path, std::ios::trunc);
+    if (!f) return false;
     f << "esp_box=" << g_cfg.espBox << "\n";
     f << "esp_name=" << g_cfg.espName << "\n";
     f << "esp_distance=" << g_cfg.espDistance << "\n";
@@ -232,4 +242,8 @@ void config::Save(const char* path)
     f << "accent_r=" << g_cfg.accent[0] << "\n";
     f << "accent_g=" << g_cfg.accent[1] << "\n";
     f << "accent_b=" << g_cfg.accent[2] << "\n";
+    f << "accent_override=" << g_cfg.accentOverride << "\n";
+    f << "watermark=" << g_cfg.watermark << "\n";
+    f << "keybind_list=" << g_cfg.keybindList << "\n";
+    return f.good();
 }

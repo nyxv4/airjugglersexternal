@@ -5,137 +5,273 @@
 #include "ui_theme.h"
 #include <cstring>
 #include <cstdio>
+#include <cctype>
 
-// ── Section header: "LABEL ─────────────────────────" ────────────────────
-inline void NyxSection(const char* label) {
-    ImGui::Spacing();
-    ImVec2 pos  = ImGui::GetCursorScreenPos();
-    float  ww   = ImGui::GetContentRegionAvail().x;
-    float  th   = ImGui::GetTextLineHeight();
-    ImVec2 tsz  = ImGui::CalcTextSize(label);
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImU32 tcol  = ImGui::GetColorU32(ImGuiCol_TextDisabled);
-    ImU32 lcol  = ImGui::GetColorU32(ImGuiCol_Separator);
-    dl->AddText(pos, tcol, label);
-    float lx = pos.x + tsz.x + 6.f;
-    float ly = pos.y + th * 0.5f;
-    dl->AddLine({lx, ly}, {pos.x + ww, ly}, lcol, 1.f);
-    ImGui::Dummy({ww, th + 2.f});
+// ── search state (menu sets g_nyxSection via NyxSection) ───────────────────
+inline char g_nyxSearch[64] = {};
+inline char g_nyxSection[40] = {};
+inline bool g_nyxJustRebound = false; // consumed by the menu-toggle logic
+extern ImFont* g_nyxFontBold;         // defined in overlay.cpp (may be null)
+
+inline bool NyxSearchActive() { return g_nyxSearch[0] != '\0'; }
+
+static inline void NyxStripId(const char* label, char* out, size_t outSz)
+{
+    size_t n = 0;
+    for (const char* s = label; *s && n + 1 < outSz; ++s)
+    {
+        if (s[0] == '#' && s[1] == '#') break;
+        out[n++] = *s;
+    }
+    out[n] = '\0';
+    // labels starting with ## are id-only: use the id itself for matching
+    if (n == 0)
+    {
+        const char* id = label[0] == '#' && label[1] == '#' ? label + 2 : label;
+        std::snprintf(out, outSz, "%s", id);
+    }
 }
 
-// ── Toggle (rounded capsule checkbox replacement) ─────────────────────────
+inline bool NyxMatches(const char* label)
+{
+    if (!NyxSearchActive()) return true;
+    char disp[96];
+    NyxStripId(label, disp, sizeof(disp));
+    char hay[160];
+    std::snprintf(hay, sizeof(hay), "%s %s", g_nyxSection, disp);
+    char needle[64];
+    std::snprintf(needle, sizeof(needle), "%s", g_nyxSearch);
+    for (char* p = hay; *p; ++p) *p = (char)std::tolower((unsigned char)*p);
+    for (char* p = needle; *p; ++p) *p = (char)std::tolower((unsigned char)*p);
+    return std::strstr(hay, needle) != nullptr;
+}
+
+// ── Section header: accent tick + label + rule ─────────────────────────────
+inline void NyxSection(const char* label, const NyxPalette* p = nullptr)
+{
+    std::snprintf(g_nyxSection, sizeof(g_nyxSection), "%s", label);
+    ImGui::Dummy({ 0.f, 8.f });
+    ImVec2 pos = ImGui::GetCursorScreenPos();
+    float ww = ImGui::GetContentRegionAvail().x;
+    float th = ImGui::GetTextLineHeight();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImU32 acc = p ? ImGui::ColorConvertFloat4ToU32(p->accent) : ImGui::GetColorU32(ImGuiCol_CheckMark);
+    ImU32 tcol = p ? ImGui::ColorConvertFloat4ToU32(p->text) : ImGui::GetColorU32(ImGuiCol_Text);
+    ImU32 lcol = p ? ImGui::ColorConvertFloat4ToU32(p->border) : ImGui::GetColorU32(ImGuiCol_Separator);
+    dl->AddRectFilled(pos, { pos.x + 3.f, pos.y + th }, acc, 1.f);
+    float lx = pos.x + 10.f;
+    if (g_nyxFontBold) ImGui::PushFont(g_nyxFontBold);
+    dl->AddText({ lx, pos.y }, tcol, label);
+    if (g_nyxFontBold) ImGui::PopFont();
+    ImVec2 tsz = ImGui::CalcTextSize(label);
+    float ly = pos.y + th * 0.5f + 1.f;
+    dl->AddLine({ lx + tsz.x + 10.f, ly }, { pos.x + ww, ly }, lcol, 1.f);
+    ImGui::Dummy({ ww, th + 4.f });
+}
+
+// ── Toggle: label left, capsule switch right-aligned ───────────────────────
 // Returns true when the value changed.
-inline bool NyxToggle(const char* label, bool* v, const NyxPalette& p) {
+inline bool NyxToggle(const char* label, bool* v, const NyxPalette& p)
+{
+    if (!NyxMatches(label)) return false;
     ImGuiWindow* win = ImGui::GetCurrentWindow();
     if (win->SkipItems) return false;
 
-    ImGuiContext&  g   = *GImGui;
-    const ImGuiID  id  = win->GetID(label);
-    const float    h   = ImGui::GetFrameHeight();          // capsule height
-    const float    w   = h * 1.75f;                       // capsule width
-    const float    r   = h * 0.5f;
+    ImGuiContext& g = *GImGui;
+    const ImGuiID id = win->GetID(label);
+    const float rowH = 24.f;
+    const float sw = 34.f, sh = 19.f, r = sh * 0.5f;
+    float avail = ImGui::GetContentRegionAvail().x;
+
+    char disp[96];
+    NyxStripId(label, disp, sizeof(disp));
 
     ImVec2 pos = ImGui::GetCursorScreenPos();
-    // invisible button for interaction
-    ImGui::InvisibleButton(label, {w + ImGui::GetStyle().ItemInnerSpacing.x +
-                                   ImGui::CalcTextSize(label).x, h});
-    bool hov     = ImGui::IsItemHovered();
+    // label
+    float textY = pos.y + (rowH - ImGui::GetTextLineHeight()) * 0.5f;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddText({ pos.x, textY },
+                ImGui::ColorConvertFloat4ToU32(*v ? p.text : p.textDim), disp);
+
+    // switch (right-aligned)
+    ImVec2 swPos = { pos.x + avail - sw, pos.y + (rowH - sh) * 0.5f };
+    ImGui::SetCursorScreenPos(swPos);
+    char btnId[128];
+    std::snprintf(btnId, sizeof(btnId), "##tog_%s", label);
+    ImGui::InvisibleButton(btnId, { sw, sh });
+    bool hov = ImGui::IsItemHovered();
     bool changed = false;
     if (ImGui::IsItemClicked()) { *v = !*v; changed = true; }
 
-    // animation: lerp knob position
     float* anim = ImGui::GetStateStorage()->GetFloatRef(id, *v ? 1.f : 0.f);
-    float  target = *v ? 1.f : 0.f;
-    *anim = *anim + (target - *anim) * ImGui::GetIO().DeltaTime * 12.f;
+    float target = *v ? 1.f : 0.f;
+    *anim += (target - *anim) * ImGui::GetIO().DeltaTime * 14.f;
     float t = *anim;
+    if (t < 0.f) t = 0.f; else if (t > 1.f) t = 1.f;
 
-    ImDrawList* dl = ImGui::GetWindowDrawList();
-    // track
-    ImVec4 offC = p.bg3;
-    ImVec4 onC  = p.accent;
-    ImVec4 trC  = { offC.x + (onC.x - offC.x) * t,
-                    offC.y + (onC.y - offC.y) * t,
-                    offC.z + (onC.z - offC.z) * t, 1.f };
-    dl->AddRectFilled({pos.x, pos.y}, {pos.x + w, pos.y + h},
+    ImVec4 offC = p.bg3, onC = p.accent;
+    if (hov) { onC.x = std::min(1.f, onC.x + 0.08f); onC.y = std::min(1.f, onC.y + 0.08f); onC.z = std::min(1.f, onC.z + 0.08f); }
+    ImVec4 trC = { offC.x + (onC.x - offC.x) * t, offC.y + (onC.y - offC.y) * t,
+                   offC.z + (onC.z - offC.z) * t, 1.f };
+    dl->AddRectFilled(swPos, { swPos.x + sw, swPos.y + sh },
                       ImGui::ColorConvertFloat4ToU32(trC), r);
-    // border
-    dl->AddRect({pos.x, pos.y}, {pos.x + w, pos.y + h},
-                ImGui::GetColorU32(ImGuiCol_Border), r, 0, 1.f);
-    // knob
-    float kx = pos.x + r + t * (w - h);
-    float ky  = pos.y + r;
-    dl->AddCircleFilled({kx, ky}, r - 2.5f, IM_COL32(255, 255, 255, 240));
+    dl->AddRect(swPos, { swPos.x + sw, swPos.y + sh },
+                ImGui::ColorConvertFloat4ToU32(p.border), r, 0, 1.f);
+    float kx = swPos.x + r + t * (sw - sh);
+    float ky = swPos.y + r;
+    dl->AddCircleFilled({ kx, ky }, r - 3.f, IM_COL32(255, 255, 255, 248));
 
-    // label to the right
-    ImGui::SameLine(0, ImGui::GetStyle().ItemInnerSpacing.x + w);
-    // restore cursor Y
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY() - h +
-                         (h - ImGui::GetTextLineHeight()) * 0.5f);
-    ImGui::TextUnformatted(label);
-    ImGui::SetCursorPosY(ImGui::GetCursorPosY()); // reset
-
+    ImGui::SetCursorScreenPos({ pos.x, pos.y + rowH });
+    ImGui::Dummy({ avail, 0.f });
     return changed;
 }
 
-// ── Thin accent slider ────────────────────────────────────────────────────
-// Drop-in replacement for ImGui::SliderFloat with a thinner track.
-inline bool NyxSliderFloat(const char* label, float* v,
-                            float mn, float mx, const char* fmt = "%.2f") {
-    ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize,   8.f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding,  ImVec2(4.f, 2.f));
-    bool r = ImGui::SliderFloat(label, v, mn, mx, fmt);
-    ImGui::PopStyleVar(2);
-    return r;
-}
-inline bool NyxSliderInt(const char* label, int* v, int mn, int mx) {
-    ImGui::PushStyleVar(ImGuiStyleVar_GrabMinSize,  8.f);
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(4.f, 2.f));
-    bool r = ImGui::SliderInt(label, v, mn, mx);
-    ImGui::PopStyleVar(2);
+// ── Label-left slider with right-aligned value ─────────────────────────────
+inline bool NyxSliderFloat(const char* label, float* v, float mn, float mx,
+                           const char* fmt = "%.2f")
+{
+    if (!NyxMatches(label)) return false;
+    char disp[96];
+    NyxStripId(label, disp, sizeof(disp));
+    float avail = ImGui::GetContentRegionAvail().x;
+    const float labelW = 132.f, valW = 58.f;
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(disp);
+    ImGui::SameLine(labelW);
+    ImGui::SetNextItemWidth(avail - labelW - valW - ImGui::GetStyle().ItemSpacing.x);
+    ImGui::PushID(label);
+    bool r = ImGui::SliderFloat("##sl", v, mn, mx, "");
+    ImGui::PopID();
+    ImGui::SameLine();
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), fmt, *v);
+    ImVec2 vsz = ImGui::CalcTextSize(buf);
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (valW - vsz.x));
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(buf);
     return r;
 }
 
-// ── Key picker button "[ X ]" ─────────────────────────────────────────────
-// Shows a small button with the current key name. Click → enter capture
-// mode; next key pressed becomes the new binding.
-// Returns true if the value changed.
-inline bool NyxKeyPicker(const char* id, int* vk, const char* vkNameFn(int)) {
+// ── Label-left combo ───────────────────────────────────────────────────────
+inline bool NyxCombo(const char* label, int* v, const char* const* items, int count)
+{
+    if (!NyxMatches(label)) return false;
+    char disp[96];
+    NyxStripId(label, disp, sizeof(disp));
+    float avail = ImGui::GetContentRegionAvail().x;
+    const float labelW = 132.f;
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(disp);
+    ImGui::SameLine(labelW);
+    ImGui::SetNextItemWidth(avail - labelW - ImGui::GetStyle().ItemSpacing.x);
+    ImGui::PushID(label);
+    bool r = ImGui::Combo("##cb", v, items, count);
+    ImGui::PopID();
+    return r;
+}
+
+// ── Key picker ─────────────────────────────────────────────────────────────
+// Click -> capture next key edge. ESC cancels, DEL/BACK clears to NONE.
+// The click that starts capture is ignored until all buttons are released.
+// Returns true if the value changed (also sets g_nyxJustRebound).
+inline bool NyxKeyPicker(const char* id, int* vk, const char* (*vkNameFn)(int),
+                         const NyxPalette* p = nullptr)
+{
+    if (!NyxMatches(id)) return false;
     static const char* s_capturing = nullptr;
+    static bool s_armed = false;
     bool changed = false;
-    char buf[32];
-    std::snprintf(buf, sizeof(buf), "[ %s ]##kp_%s", vkNameFn(*vk), id);
     bool capturing = (s_capturing == id);
-    if (capturing) {
-        ImGui::PushStyleColor(ImGuiCol_Button,        {0.9f,0.4f,0.1f,1.f});
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, {1.0f,0.5f,0.2f,1.f});
-        std::snprintf(buf, sizeof(buf), "[ ... ]##kp_%s", id);
+
+    char buf[48];
+    if (capturing)
+        std::snprintf(buf, sizeof(buf), "[ ... ]");
+    else
+        std::snprintf(buf, sizeof(buf), "[ %s ]", *vk == 0 ? "NONE" : vkNameFn(*vk));
+
+    if (capturing && p)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Button, p->accent);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, p->accentHov);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, p->accentAct);
     }
-    if (ImGui::SmallButton(buf)) s_capturing = id;
-    if (capturing) {
-        ImGui::PopStyleColor(2);
-        for (int k = 1; k < 256; ++k) {
-            if (k == VK_LBUTTON || k == VK_RBUTTON) continue;
-            if (GetAsyncKeyState(k) & 0x8000) {
-                *vk = k; s_capturing = nullptr; changed = true; break;
-            }
+    char btnId[96];
+    std::snprintf(btnId, sizeof(btnId), "%s##kp_%s", buf, id);
+    if (ImGui::SmallButton(btnId))
+    {
+        s_capturing = id;
+        s_armed = false;
+    }
+    if (capturing)
+    {
+        if (p) ImGui::PopStyleColor(3);
+        if (!s_armed)
+        {
+            bool anyDown = false;
+            for (int k = VK_LBUTTON; k <= VK_RBUTTON; ++k)
+                if (GetAsyncKeyState(k) & 0x8000) { anyDown = true; break; }
+            if (!anyDown && !(GetAsyncKeyState(VK_XBUTTON1) & 0x8000) &&
+                !(GetAsyncKeyState(VK_XBUTTON2) & 0x8000))
+                s_armed = true;
         }
+        else
+        {
+            static bool prevDown[256] = {};
+            for (int k = 1; k < 256; ++k)
+            {
+                bool down = (GetAsyncKeyState(k) & 0x8000) != 0;
+                bool edge = down && !prevDown[k];
+                prevDown[k] = down;
+                if (!edge) continue;
+                if (k == VK_LBUTTON || k == VK_RBUTTON) continue;
+                if (k == VK_ESCAPE) { s_capturing = nullptr; }
+                else if (k == VK_DELETE || k == VK_BACK) { *vk = 0; s_capturing = nullptr; changed = true; }
+                else { *vk = k; s_capturing = nullptr; changed = true; }
+                break;
+            }
+            if (changed) g_nyxJustRebound = true;
+        }
+        if (ImGui::IsItemHovered() && !s_capturing)
+            ImGui::SetTooltip("Click, then press a key\nEsc = cancel · Del = clear");
+    }
+    else if (ImGui::IsItemHovered())
+    {
+        ImGui::SetTooltip("Click, then press a key\nEsc = cancel · Del = clear");
     }
     return changed;
 }
 
-// ── Accent-colored inline dot indicator ──────────────────────────────────
-inline void NyxDot(ImU32 col) {
-    ImVec2 p = ImGui::GetCursorScreenPos();
-    float  r = ImGui::GetTextLineHeight() * 0.35f;
-    ImGui::GetWindowDrawList()->AddCircleFilled(
-        {p.x + r, p.y + ImGui::GetTextLineHeight() * 0.5f}, r, col);
-    ImGui::Dummy({r * 2.f + 4.f, ImGui::GetTextLineHeight()});
-    ImGui::SameLine(0, 0);
+// ── Key row: label left, picker right ──────────────────────────────────────
+inline bool NyxKeyRow(const char* label, const char* id, int* vk,
+                      const char* (*vkNameFn)(int), const NyxPalette& p)
+{
+    if (!NyxMatches(label)) return false;
+    char disp[96];
+    NyxStripId(label, disp, sizeof(disp));
+    float avail = ImGui::GetContentRegionAvail().x;
+    const float labelW = 132.f;
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(disp);
+    ImGui::SameLine(labelW);
+    ImGui::SetNextItemWidth(avail - labelW - ImGui::GetStyle().ItemSpacing.x);
+    bool r = NyxKeyPicker(id, vk, vkNameFn, &p);
+    (void)avail;
+    return r;
 }
 
-// ── Full-width styled button ──────────────────────────────────────────────
-inline bool NyxButton(const char* label, ImVec2 sz = {0, 0}) {
+// ── Button ─────────────────────────────────────────────────────────────────
+inline bool NyxButton(const char* label, ImVec2 sz = { 0, 0 }, bool danger = false,
+                      const NyxPalette* p = nullptr)
+{
     if (sz.x == 0) sz.x = ImGui::GetContentRegionAvail().x;
     if (sz.y == 0) sz.y = ImGui::GetFrameHeight() + 4.f;
+    if (danger && p)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Button, { p->red.x, p->red.y, p->red.z, 0.75f });
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, p->red);
+        bool r = ImGui::Button(label, sz);
+        ImGui::PopStyleColor(2);
+        return r;
+    }
     return ImGui::Button(label, sz);
 }

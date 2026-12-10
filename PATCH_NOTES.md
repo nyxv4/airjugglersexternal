@@ -1,5 +1,21 @@
 # NYX External — Patch Notes
 
+## v50 — Sidebar UI rebuild + offsets resilience (nothing-worked fixes)
+- UI: sidebar layout (Aimbot / Visuals / Hitbox / Movement / Keybinds / Config) replacing top tabs; menu now scrolls instead of clipping controls off-window
+- UI: feature search in the sidebar filters every control by name/section
+- UI: real Segoe UI 15px font (was blurry 13px bitmap scaled up), bold headers
+- UI: ESP preview dummy target in Visuals tab (box/name/kit/health/chams/skeleton/snaplines/hitbox react to toggles live)
+- UI: label-left/right-aligned widgets everywhere (toggles, sliders with right-aligned values, combos, key rows); dependent sliders grey out instead of hiding
+- UI: watermark pill (top-right) + active keybind list (top-left) replacing the old status strip; both toggleable in Config
+- UI: theme swatch grid, custom-accent override is now opt-in (themes recolor the accent again), accent edits apply instantly (HSV-derived hover/active shades)
+- UI: config slots list (load/delete saved configs in place), save/load status feedback, sanitized config names, two-click Reset/Destroy with confirmation, settings autosave on rebind/menu-close
+- Fix: config Load of a missing file no longer wipes current settings to defaults; Save reports failure
+- Fix: offsets fetch is multi-source (theo -> rbxoffsets latest -> theo archive by version) with a disk cache of the last-good dump and essential-field validation, so a single dead/slow dumper host no longer leaves the external dead
+- Fix: WorldToScreen finds the Roblox window by PID (window title is the experience name, not "Roblox")
+- Fix: DataModel resolve falls back to the FakeDataModel global pointer chain
+- Fix: string reads are single bounded RPMs instead of one syscall per character
+- Fix: synced config clamps with UI slider ranges (values no longer silently rewritten on load)
+
 ## v49 — Full UI overhaul (palette theme system)
 - Feat: 8-theme system (Midnight, Incognito, Neon, Light, Vape, Nyx, Cherry, Ocean)
 - Feat: NyxToggle — animated capsule toggle replacing all checkboxes

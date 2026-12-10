@@ -54,15 +54,23 @@ Or open the folder in Visual Studio and build `Release|x64`.
 3. `INSERT` toggles the menu. `END` closes the app.
 4. Config is saved to `config/nyx.cfg` on exit.
 
-## Features (v1)
+## Features (v50)
 
-- ESP: box, name, distance, health bar, snaplines, team check
-- Aimbot: hold `X`, configurable FOV/smoothness/range
-- Triggerbot: hold `X`, fires when crosshair is on an enemy
-- Hitbox expander: hold `C`, configurable multiplier + stud cap
-  (set `hitbox_max=14.4` for Bedwars)
+- Sidebar menu (Aimbot / Visuals / Hitbox / Movement / Keybinds / Config)
+  with feature search, live ESP preview, theme swatches, config slots
+- ESP: box, name + kit, distance, health bar, snaplines, team check,
+  visibility rays, chams, skeleton, hitbox bounds, object/item-drop ESP
+- Aimbot: hold/toggle/always activation, FOV + draw circle, X/Y smoothing,
+  humanized shake/prediction, team/knock/health/range/wall filters,
+  priority modes, trigger assist
+- Hitbox expander (hold/toggle/always, stud cap - `hitbox_max=14.4` default
+  is Bedwars-safe), hit-fix swing plant, reach lunge
+- Movement: walkspeed, jump power, fly, spin, anti-void, anti-AFK
+- HUD: watermark pill + active keybind list (toggleable in Config)
 - Streamproof overlay (`WDA_EXCLUDEFROMCAPTURE`)
-- Runtime offsets fetched from `imtheo.lol` (auto-updates with Roblox)
+- Runtime offsets, multi-source with disk cache: theo (`imtheo.lol`) ->
+  rbxoffsets latest dump -> theo archive; last-good dump cached in
+  `config/offsets_cache.cs` so launches work while dumpers lag a Roblox update
 
 ## Notes
 

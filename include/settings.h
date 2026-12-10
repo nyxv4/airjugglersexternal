@@ -94,6 +94,9 @@ struct Settings
     float uiOpacity = 0.97f;    // overall window background alpha 0.5-1.0
     int uiLayout = 1;           // sidebar is the only layout now
     float accent[3] = { 0.55f, 0.30f, 0.95f }; // nyx purple
+    bool accentOverride = false; // false = use the selected theme's own accent
+    bool watermark = true;       // top-right HUD pill
+    bool keybindList = true;     // top-left active-binds HUD
     float uiScale = 1.f;        // imgui font/global scale
     // movement suite (humanoid writes - originals restored on disable)
     bool moveSpeedOn = false; float moveSpeed = 24.f;  // walkspeed 16-100
@@ -106,10 +109,12 @@ struct Settings
 
 extern Settings g_cfg;
 
-inline const char* NYX_VERSION = "49";
+inline const char* NYX_VERSION = "50";
 
 namespace config
 {
-    void Load(const char* path = "config\\nyx.cfg");
-    void Save(const char* path = "config\\nyx.cfg");
+    // Load returns false (leaving g_cfg untouched) when the file can't be opened,
+    // so loading a missing/typo'd config can never wipe current settings to defaults.
+    bool Load(const char* path = "config\\nyx.cfg");
+    bool Save(const char* path = "config\\nyx.cfg");
 }
