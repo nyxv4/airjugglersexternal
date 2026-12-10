@@ -131,6 +131,11 @@ namespace offsets
             }
         }
 
+        // 5) last resort: snapshot vendored in the repo - survives every
+        // upstream source being down at once
+        if (tryData(http::Get("https://raw.githubusercontent.com/nyxv4/airjugglersexternal/main/Offsets.cs")))
+            return true;
+
         return false;
     }
 

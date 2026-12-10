@@ -1776,7 +1776,11 @@ static void RestoreHitboxes()
 {
     if (g_mem.IsAttached())
         for (auto& [part, e] : g_hitboxMap)
-            if (e.prim) g_mem.Write<Vec3>(e.prim + OFF("Primitive", "Size"), e.orig);
+            // only restore if the part still owns this primitive - after
+            // a respawn the address is freed/reused and the write would
+            // corrupt whatever object landed there
+            if (e.prim && g_mem.ReadPtr(part + OFF("BasePart", "Primitive")) == e.prim)
+                g_mem.Write<Vec3>(e.prim + OFF("Primitive", "Size"), e.orig);
     g_hitboxMap.clear();
     g_hitboxParts.clear();
 }
@@ -1860,6 +1864,11 @@ static void RunHitbox()
         Vec3 cur = g_mem.Read<Vec3>(e.prim + OFF("Primitive", "Size"));
         if (cur.x != e.expected.x || cur.y != e.expected.y || cur.z != e.expected.z)
         {
+            // verify the part still owns this primitive before writing -
+            // a freed+reallocated prim address makes WPM corrupt whatever
+            // reused it (this is what crashed ClientFighter/game lua)
+            if (g_mem.ReadPtr(it->first + OFF("BasePart", "Primitive")) != e.prim)
+            { it = g_hitboxMap.erase(it); continue; }
             g_mem.Write<Vec3>(e.prim + OFF("Primitive", "Size"), e.expected);
             e.lastWrite = now;
         }
@@ -2006,6 +2015,13 @@ static void RunHitfix()
         }
         else
         {
+            // the prim can die mid-freeze (respawn/reset) - re-verify the
+            // hrp still owns it before every write or WPM hits reused memory
+            if (g_mem.ReadPtr(g_hitfixHrp + OFF("BasePart", "Primitive")) != g_hitfixPrim)
+            {
+                g_hitfixPrim = 0; s_freezing = false;
+                return;
+            }
             // write both halves of the transform every frame - position
             // alone gets corrected by physics while the character rotates
             g_mem.Write<Vec3>(g_hitfixPrim + OFF("Primitive", "Position"), s_frozenPos);
@@ -2026,6 +2042,7 @@ static uintptr_t LocalHrpPrimitive()
 // (angular velocity while key held). all gated on focus + attach.
 
 static uintptr_t g_moveHum = 0;
+static uintptr_t g_moveChar = 0;
 static DWORD g_moveRefresh = 0;
 static float g_origSpeed = -1.f, g_origJump = -1.f;
 static bool g_moveWasOn = false;
@@ -2035,11 +2052,14 @@ static uintptr_t LocalHumanoid()
     auto& w = sdk::Get();
     if (!w.localPlayer) return 0;
     DWORD now = GetTickCount();
+    // a respawn swaps ModelInstance - drop the cached humanoid right away
+    // instead of writing speed/jump into the freed instance for up to 1s
+    uintptr_t charAddr = g_mem.ReadPtr(w.localPlayer + OFF("Player", "ModelInstance"));
+    if (charAddr != g_moveChar) { g_moveChar = charAddr; g_moveHum = 0; }
     if (now >= g_moveRefresh || !g_moveHum)
     {
         g_moveRefresh = now + 1000;
         g_moveHum = 0;
-        uintptr_t charAddr = g_mem.ReadPtr(w.localPlayer + OFF("Player", "ModelInstance"));
         if (charAddr)
             for (auto& c : Instance(charAddr).GetChildren())
                 if (c.GetClassName() == "Humanoid") { g_moveHum = c.addr; break; }
@@ -2053,14 +2073,21 @@ static void RunMovement()
         && g_mem.IsAttached() && GameFocused();
     if (!want)
     {
-        // restore originals once when everything is off
+        // restore originals once when everything is off - but only if
+        // the humanoid is still parented to the live character, else the
+        // restore writes land in freed memory
         if (g_moveWasOn && g_moveHum)
         {
-            uintptr_t wsO = offsets::Get("Humanoid", "Walkspeed");
-            if (!wsO) wsO = offsets::Get("Humanoid", "WalkSpeed");
-            uintptr_t jpO = offsets::Get("Humanoid", "JumpPower");
-            if (g_origSpeed >= 0.f && wsO) g_mem.Write<float>(g_moveHum + wsO, g_origSpeed);
-            if (g_origJump >= 0.f && jpO) g_mem.Write<float>(g_moveHum + jpO, g_origJump);
+            uintptr_t charAddr = g_mem.ReadPtr(sdk::Get().localPlayer + OFF("Player", "ModelInstance"));
+            bool alive = charAddr && g_mem.ReadPtr(g_moveHum + OFF("Instance", "Parent")) == charAddr;
+            if (alive)
+            {
+                uintptr_t wsO = offsets::Get("Humanoid", "Walkspeed");
+                if (!wsO) wsO = offsets::Get("Humanoid", "WalkSpeed");
+                uintptr_t jpO = offsets::Get("Humanoid", "JumpPower");
+                if (g_origSpeed >= 0.f && wsO) g_mem.Write<float>(g_moveHum + wsO, g_origSpeed);
+                if (g_origJump >= 0.f && jpO) g_mem.Write<float>(g_moveHum + jpO, g_origJump);
+            }
         }
         g_moveWasOn = false;
         g_origSpeed = g_origJump = -1.f;
@@ -2069,6 +2096,10 @@ static void RunMovement()
     g_moveWasOn = true;
     uintptr_t hum = LocalHumanoid();
     if (!hum) return;
+    // hum could have been unparented between scans while the char lives -
+    // confirm the parent link before writing walkspeed/jumppower into it
+    if (g_mem.ReadPtr(hum + OFF("Instance", "Parent")) != g_moveChar)
+    { g_moveHum = 0; return; }
 
     uintptr_t wsO = offsets::Get("Humanoid", "Walkspeed");
     if (!wsO) wsO = offsets::Get("Humanoid", "WalkSpeed");
