@@ -98,6 +98,7 @@ struct PlayerBox
     Vec3 skelPos[SK_COUNT]{}; // world positions, zero = missing
     bool skelOk = false;
     std::vector<uintptr_t> hitPrims; // primitive ptrs for hitbox esp
+    std::vector<uintptr_t> hbParts;  // game HitboxHead/HitboxBody primitives
 };
 
 static std::vector<PlayerBox> g_players;
@@ -106,6 +107,7 @@ static bool g_aimbotHadTarget = false;
 // live feature state for the on-screen status line - set inside each
 // Run* function right after its activation check passes
 static bool g_aimbotActive = false;
+static bool g_killauraActive = false;
 static Vec2 g_localScreen;
 static float g_localX, g_localY; // screen center of roblox client
 // (g_lastSwingAt removed - hitfix no longer tracks swing windows)
@@ -289,6 +291,9 @@ struct CachedPlayer
     uintptr_t head = 0, hrp = 0, humanoid = 0;
     uintptr_t torso = 0, upperTorso = 0, lowerTorso = 0;
     uintptr_t team = 0;
+    uint32_t teamColor = 0;
+    bool neutral = true;
+    int teamId = -1;
     std::string name;
     std::string kit;
     ImU32 kitCol = 0;
@@ -299,6 +304,9 @@ struct CachedPlayer
     // primitive pointers for every body part - hitbox esp reads pos/size/
     // rotation straight off these, no per-frame child walks
     std::vector<uintptr_t> prims;
+    // BedWars' real client hitboxes (HitboxHead / HitboxBody / ...); the
+    // expander writes these instead of the invisible HRP
+    std::vector<uintptr_t> hitPrims;
     // r15 limb part addresses for skeleton esp (0 = not present)
     uintptr_t skel[SK_COUNT] = {};
     // attribute scans are expensive (dozens of RPM reads per player) -
@@ -315,8 +323,12 @@ static void RefreshPlayer(CachedPlayer& cp, const Instance& p)
     cp.head = cp.hrp = cp.humanoid = 0;
     cp.torso = cp.upperTorso = cp.lowerTorso = 0;
     cp.prims.clear();
+    cp.hitPrims.clear();
     memset(cp.skel, 0, sizeof(cp.skel));
     cp.team = g_mem.ReadPtr(p.addr + OFF("Player", "Team"));
+    cp.teamColor = g_mem.Read<uint32_t>(p.addr + OFF("Player", "TeamColor"));
+    cp.neutral = g_mem.Read<uint8_t>(p.addr + OFF("Player", "Neutral")) != 0;
+    cp.teamId = -1;
     cp.refreshAt = GetTickCount() + 500;
 
     Instance ch(cp.character);
@@ -340,6 +352,8 @@ static void RefreshPlayer(CachedPlayer& cp, const Instance& p)
             for (auto& b : c.GetChildren()) tryKit(b.GetName());
     }
 
+    std::vector<uintptr_t> hbOnly;
+    uintptr_t headPrim = 0, hrpPrim = 0;
     for (auto& c : ch.GetChildren())
     {
         std::string cn = c.GetName();
@@ -361,13 +375,25 @@ static void RefreshPlayer(CachedPlayer& cp, const Instance& p)
             for (auto& s : sk) if (cn == s.n) { cp.skel[s.i] = c.addr; break; }
         }
         if (cp.humanoid == 0 && c.GetClassName() == "Humanoid") cp.humanoid = c.addr;
-        // hitbox esp: cache primitive ptrs for every body part
-        if (g_cfg.espHitbox && cp.prims.size() < 16 && IsPartClass(c.GetClassName()))
+        if (IsPartClass(c.GetClassName()))
         {
             uintptr_t prim = g_mem.ReadPtr(c.addr + OFF("BasePart", "Primitive"));
-            if (prim) cp.prims.push_back(prim);
+            if (prim)
+            {
+                // hitbox esp: body-part bounds
+                if (g_cfg.espHitbox && cp.prims.size() < 24) cp.prims.push_back(prim);
+                // BedWars ships hidden HitboxHead/HitboxBody/PhysicalHitbox
+                // parts; those are what the game's own swing ray tests.
+                if (cn.find("Hitbox") != std::string::npos) hbOnly.push_back(prim);
+                else if (cn == "Head") headPrim = prim;
+                else if (cn == "HumanoidRootPart") hrpPrim = prim;
+            }
         }
     }
+    // only fall back to visible Head/HRP when the game has no Hitbox parts,
+    // otherwise the expander would visually inflate the player's head
+    if (!hbOnly.empty()) cp.hitPrims = std::move(hbOnly);
+    else { if (headPrim) cp.hitPrims.push_back(headPrim); if (hrpPrim) cp.hitPrims.push_back(hrpPrim); }
     // NOTE: display-name / humanoid-name guessing was removed - usernames
     // are not kit identifiers and produced false kit labels. reliable
     // sources only: replicated attributes (below) + instance names.
@@ -391,12 +417,25 @@ static void RefreshPlayer(CachedPlayer& cp, const Instance& p)
                 for (auto& [k, v] : inst.GetAttributes(dbg))
                 {
                     std::string lk = ToLower(k);
+                    if (lk == "teamid")
+                    {
+                        try { cp.teamId = std::stoi(v); } catch (...) { cp.teamId = -1; }
+                    }
                     if (lk.find("kit") != std::string::npos || lk.find("class") != std::string::npos)
                     {
                         // attribute values are the documented kit id source
-                        // (PlayingAsKits=pyro etc.) - they override name guesses
-                        if (auto* k = MatchKit(ToLower(v)))
+                        // (PlayingAsKits=pyro etc.) - they override name
+                        // guesses. Numeric kit ids still get a readable label.
+                        std::string lv = ToLower(v);
+                        if (auto* k = MatchKit(lv))
                         { cp.kit = k->label; cp.kitCol = k->col; cp.kitAttr = true; }
+                        else if (!v.empty() && v.size() <= 24 && cp.kit.empty())
+                        {
+                            cp.kit = "KIT " + v;
+                            for (auto& c : cp.kit) c = (char)toupper((unsigned char)c);
+                            cp.kitCol = IM_COL32(190, 170, 235, 255);
+                            cp.kitAttr = true;
+                        }
                     }
                     if (logThis && attrDump.size() < 400)
                     {
@@ -438,6 +477,7 @@ struct NpcCache
     std::string name;
     uintptr_t head = 0, hrp = 0, torso = 0, upper = 0, lower = 0, humanoid = 0;
     std::vector<uintptr_t> prims;
+    std::vector<uintptr_t> hitPrims;
 };
 static std::vector<NpcCache> g_npcs;
 static DWORD g_npcScanAt = 0;
@@ -448,6 +488,8 @@ static void ScanNpcModel(uintptr_t maddr, const std::string& mname,
     if (playerChars.count(maddr)) return; // skip real player characters
     Instance m(maddr);
     NpcCache n; n.model = maddr; n.name = mname;
+    std::vector<uintptr_t> hbOnly;
+    uintptr_t headPrim = 0, hrpPrim = 0;
     for (auto& c : m.GetChildren())
     {
         std::string cn = c.GetName();
@@ -457,12 +499,20 @@ static void ScanNpcModel(uintptr_t maddr, const std::string& mname,
         else if (cn == "UpperTorso") n.upper = c.addr;
         else if (cn == "LowerTorso") n.lower = c.addr;
         if (!n.humanoid && c.GetClassName() == "Humanoid") n.humanoid = c.addr;
-        if (g_cfg.espHitbox && n.prims.size() < 16 && IsPartClass(c.GetClassName()))
+        if (IsPartClass(c.GetClassName()))
         {
             uintptr_t prim = g_mem.ReadPtr(c.addr + OFF("BasePart", "Primitive"));
-            if (prim) n.prims.push_back(prim);
+            if (prim)
+            {
+                if (g_cfg.espHitbox && n.prims.size() < 24) n.prims.push_back(prim);
+                if (cn.find("Hitbox") != std::string::npos) hbOnly.push_back(prim);
+                else if (cn == "Head") headPrim = prim;
+                else if (cn == "HumanoidRootPart") hrpPrim = prim;
+            }
         }
     }
+    if (!hbOnly.empty()) n.hitPrims = std::move(hbOnly);
+    else { if (headPrim) n.hitPrims.push_back(headPrim); if (hrpPrim) n.hitPrims.push_back(hrpPrim); }
     if (n.head && n.hrp && n.humanoid) g_npcs.push_back(n);
 }
 
@@ -775,6 +825,27 @@ static void DrawObjEsp(ImDrawList* dl)
     DrawObjEntries(dl, g_itemDrops);
 }
 
+static int LocalTeamId()
+{
+    static int cached = -1;
+    static DWORD scanAt = 0;
+    DWORD now = GetTickCount();
+    auto& w = sdk::Get();
+    if (!w.localPlayer) return -1;
+    if (now >= scanAt)
+    {
+        scanAt = now + 4000;
+        cached = -1;
+        for (auto& [k, v] : Instance(w.localPlayer).GetAttributes(false))
+        {
+            if (ToLower(k) != "teamid") continue;
+            try { cached = std::stoi(v); } catch (...) {}
+            break;
+        }
+    }
+    return cached;
+}
+
 static void CollectPlayers()
 {
     g_players.clear();
@@ -782,6 +853,7 @@ static void CollectPlayers()
     if (!w.localPlayer) { g_cache.clear(); return; }
 
     uintptr_t localTeam = g_mem.ReadPtr(w.localPlayer + OFF("Player", "Team"));
+    int localTeamId = LocalTeamId();
     Vec3 localPos = CachedLocalPos();
 
     // local knock state (FallingDown=0, Ragdoll=1, GettingUp=2)
@@ -808,7 +880,7 @@ static void CollectPlayers()
         }
     }
 
-    HWND rbx = FindWindowW(nullptr, L"Roblox");
+    HWND rbx = sdk::RobloxWindow();
     if (!rbx) return;
     RECT rc{}; POINT pt{};
     GetClientRect(rbx, &rc); ClientToScreen(rbx, &pt);
@@ -836,10 +908,14 @@ static void CollectPlayers()
         if (Instance::PartTransparency(cp.head) > 0.9f) continue;
 
         bool teammate = false;
-        if (g_cfg.espTeamCheck || g_cfg.aimbotTeamCheck)
+        if (g_cfg.espTeamCheck || g_cfg.aimbotTeamCheck || g_cfg.killauraTeamCheck)
         {
-            uintptr_t t = g_mem.ReadPtr(p.addr + OFF("Player", "Team"));
-            teammate = (t != 0 && t == localTeam);
+            // Only trust real team objects or a replicated TeamID. The old
+            // TeamColor fallback treated every white lobby player as a
+            // teammate (BedWars gives everyone the same default color before
+            // a match), which hid ~90% of the ESP in the lobby.
+            if (localTeam && cp.team) teammate = (cp.team == localTeam);
+            else if (localTeamId >= 0 && cp.teamId >= 0) teammate = (cp.teamId == localTeamId);
             if (teammate && !g_cfg.espShowTeammates && g_cfg.espTeamCheck) continue;
         }
 
@@ -872,6 +948,7 @@ static void CollectPlayers()
         pb.kitCol = cp.kitCol;
         pb.kitAttr = cp.kitAttr;
         pb.hitPrims = cp.prims;
+        pb.hbParts = cp.hitPrims;
         // skeleton esp: world positions for each cached r15 part
         if (g_cfg.espSkeleton)
         {
@@ -937,6 +1014,7 @@ static void CollectPlayers()
         pb.teammate = false;
         pb.isNpc = true;
         pb.hitPrims = n.prims;
+        pb.hbParts = n.hitPrims;
         if (n.humanoid)
         {
             pb.health = g_mem.Read<float>(n.humanoid + OFF("Humanoid", "Health"));
@@ -1111,35 +1189,12 @@ static bool ReadPrimBox(uintptr_t prim, PrimSnapshot& s)
     return true;
 }
 
-// projection context - same math as sdk::WorldToScreen but the view
-// matrix + window rect are fetched once per frame instead of per point
-struct ProjCtx { Matrix4 m; float rw, rh, ox, oy; };
+// Camera-based projection (no VisualEngine/ViewMatrix). One snapshot is
+// built per ESP frame and reused for every body-part corner.
+using ProjCtx = sdk::Projector;
 
-static bool InitProj(ProjCtx& p)
-{
-    HWND hwnd = FindWindowW(nullptr, L"Roblox");
-    auto& w = sdk::Get();
-    if (!hwnd || !w.visualEngine) return false;
-    RECT rc; POINT pt{};
-    if (!GetClientRect(hwnd, &rc) || !ClientToScreen(hwnd, &pt)) return false;
-    p.rw = (float)(rc.right - rc.left); p.rh = (float)(rc.bottom - rc.top);
-    p.ox = (float)pt.x; p.oy = (float)pt.y;
-    p.m = g_mem.Read<Matrix4>(w.visualEngine + OFF("VisualEngine", "ViewMatrix"));
-    return true;
-}
-
-static bool ProjPt(const ProjCtx& p, const Vec3& w, Vec2& out)
-{
-    float x = w.x * p.m.m[0] + w.y * p.m.m[1] + w.z * p.m.m[2] + p.m.m[3];
-    float y = w.x * p.m.m[4] + w.y * p.m.m[5] + w.z * p.m.m[6] + p.m.m[7];
-    float z = w.x * p.m.m[8] + w.y * p.m.m[9] + w.z * p.m.m[10] + p.m.m[11];
-    float wv = w.x * p.m.m[12] + w.y * p.m.m[13] + w.z * p.m.m[14] + p.m.m[15];
-    if (wv < 0.1f) { out = { -1, -1 }; return false; }
-    float inv = 1.f / wv;
-    out.x = ((p.rw / 2) * (x * inv) + (p.rw / 2)) + p.ox;
-    out.y = (-(p.rh / 2) * (y * inv) + (p.rh / 2)) + p.oy;
-    return true;
-}
+static bool InitProj(ProjCtx& p) { return p.Init(); }
+static bool ProjPt(const ProjCtx& p, const Vec3& w, Vec2& out) { return p.Project(w, out); }
 
 static void DrawHitboxEsp(ImDrawList* dl)
 {
@@ -1750,6 +1805,88 @@ static void RunAimbot()
     AimMove(mx, my);
 }
 
+// ---------------- killaura ----------------
+// picks the closest valid enemy inside the killaura FOV circle, pulls the
+// crosshair onto them and clicks at the configured CPS. Clicks only once
+// the crosshair is actually near the target, so it doesn't flail at air.
+
+static void RunKillaura()
+{
+    g_killauraActive = false;
+    if (!g_cfg.killauraEnabled || !g_mem.IsAttached()) return;
+    if (g_cfg.menuVisible || !GameFocused()) return;
+    if (!IsBedWars()) return;
+
+    static bool toggled = false, wasDown = false;
+    if (!ActKey(g_cfg.killauraKey, g_cfg.killauraMode, toggled, wasDown)) return;
+    g_killauraActive = true;
+    if (g_players.empty()) return;
+    if (g_cfg.aimbotKnockCheck && g_localKnocked) return;
+
+    float cx = g_localX, cy = g_localY;
+    const PlayerBox* best = nullptr;
+    float bestD = 1e9f;
+    Vec2 bestScreen{};
+    Vec3 eye{};
+
+    bool wallOn = g_cfg.killauraWallCheck;
+    if (wallOn)
+    {
+        UpdateOccluders();
+        Vec3 lp = CachedLocalPos();
+        eye = { lp.x, lp.y + 1.5f, lp.z };
+    }
+
+    for (auto& p : g_players)
+    {
+        if (p.teammate && g_cfg.killauraTeamCheck) continue;
+        if (g_cfg.killauraHealthCheck && p.health <= 0.f) continue;
+        if (p.dist > g_cfg.killauraRange) continue;
+
+        Vec2 hs;
+        if (!sdk::WorldToScreen(p.headWorld, hs) || hs.x == -1.f) continue;
+        float dx = hs.x - cx, dy = hs.y - cy;
+        float d = sqrtf(dx * dx + dy * dy);
+        if (d > g_cfg.killauraFov) continue;
+        if (wallOn && !g_occluders.empty() &&
+            RayBlockedSamples(eye, { p.rootWorld.x, p.rootWorld.y + 1.f, p.rootWorld.z }) >= 2)
+            continue;
+
+        // prefer crosshair distance, but bias toward closer bodies when two
+        // targets are nearly under the crosshair
+        float metric = d + p.dist * 0.35f;
+        if (metric < bestD) { bestD = metric; best = &p; bestScreen = hs; }
+    }
+    if (!best) return;
+
+    float dx = bestScreen.x - cx, dy = bestScreen.y - cy;
+    float aimDist = sqrtf(dx * dx + dy * dy);
+
+    if (g_cfg.killauraAutoAim)
+    {
+        float dt = std::clamp(g_frameDt, 0.001f, 0.05f);
+        float f = 1.f - std::exp(-dt * 26.f);
+        if (aimDist > 1.5f) AimMove(dx * f, dy * f);
+        // don't swing until the crosshair is on the target
+        if (aimDist > 28.f) return;
+    }
+
+    static DWORD lastClick = 0;
+    DWORD now = GetTickCount();
+    DWORD interval = (DWORD)(1000.f / std::max(1.f, g_cfg.killauraCps));
+    if (now - lastClick < interval) return;
+    lastClick = now;
+    mouse_click();
+
+    static DWORD lastLog = 0;
+    if (now - lastLog > 3000)
+    {
+        lastLog = now;
+        Log("[nyx] killaura target='%s' dist=%.1f st aim=%.1f px",
+            best->name.c_str(), best->dist, aimDist);
+    }
+}
+
 // ---------------- hitbox expander (rate-limited) ----------------
 // writes Primitive.Size on enemy HRPs so hits register easier. v44 rework:
 // writes are throttled to ~12hz per part instead of every frame - the
@@ -1796,21 +1933,42 @@ static void ScanHitboxParts()
     g_hitboxParts.clear();
     auto& w = sdk::Get();
     if (!w.localPlayer) return;
+
+    // same signals as the ESP: real Team pointer, else replicated TeamID.
+    // TeamColor is deliberately ignored (everyone shares the lobby color).
     uintptr_t localTeam = g_mem.ReadPtr(w.localPlayer + OFF("Player", "Team"));
+    int localTeamId = LocalTeamId();
+
+    auto isTeammate = [&](const CachedPlayer& cp) {
+        if (localTeam && cp.team) return cp.team == localTeam;
+        if (localTeamId >= 0 && cp.teamId >= 0) return cp.teamId == localTeamId;
+        return false;
+    };
 
     std::unordered_set<uintptr_t> seen;
     for (auto& [paddr, cp] : g_cache)
     {
-        if (cp.character == 0) continue;
-        if (localTeam && cp.team == localTeam) continue;
-        if (cp.hrp) { g_hitboxParts.push_back(cp.hrp); seen.insert(cp.hrp); }
+        if (cp.character == 0 || isTeammate(cp)) continue;
+        // BedWars' own hitbox parts first. Only fall back to head/HRP when
+        // the client build has no Hitbox* children.
+        for (uintptr_t prim : cp.hitPrims)
+            if (prim && seen.insert(prim).second) g_hitboxParts.push_back(prim);
+        if (cp.hitPrims.empty())
+        {
+            for (uintptr_t part : { cp.head, cp.hrp })
+            {
+                if (!part) continue;
+                uintptr_t prim = g_mem.ReadPtr(part + OFF("BasePart", "Primitive"));
+                if (prim && seen.insert(prim).second) g_hitboxParts.push_back(prim);
+            }
+        }
     }
     for (auto& n : g_npcs)
-        if (n.hrp) { g_hitboxParts.push_back(n.hrp); seen.insert(n.hrp); }
+        for (uintptr_t prim : n.hitPrims)
+            if (prim && seen.insert(prim).second) g_hitboxParts.push_back(prim);
 
-    for (uintptr_t part : g_hitboxParts)
+    for (uintptr_t prim : g_hitboxParts)
     {
-        uintptr_t prim = g_mem.ReadPtr(part + OFF("BasePart", "Primitive"));
         if (!prim) continue;
         Vec3 orig = g_mem.Read<Vec3>(prim + OFF("Primitive", "Size"));
         // sanity: reject degenerate/absurd sizes - a bad read here would
@@ -1821,7 +1979,7 @@ static void ScanHitboxParts()
         e.prim = prim;
         e.orig = orig;
         e.expected = HitboxExpected(orig);
-        g_hitboxMap[part] = e;
+        g_hitboxMap[prim] = e;
     }
 }
 
@@ -1837,7 +1995,7 @@ static void RunHitbox()
     static bool wasHeld = false;
     static bool toggled = false, wasDown = false;
     bool held = g_cfg.hitboxEnabled && g_mem.IsAttached() && GameFocused() &&
-        ActKey(g_cfg.hitboxKey, g_cfg.hitboxMode, toggled, wasDown);
+        IsBedWars() && ActKey(g_cfg.hitboxKey, g_cfg.hitboxMode, toggled, wasDown);
     if (!held)
     {
         if (wasHeld) RestoreHitboxes();
@@ -1898,6 +2056,79 @@ struct Rot9 { float m[9]; };
 static Rot9 s_frozenRot{};
 static uintptr_t LocalHumanoid();
 
+// hitfix target burst: expand the closest enemy's BedWars hitbox parts for
+// one click window. These are the parts the client's own swing ray tests, so
+// this is what actually turns near-misses into registered hits.
+struct HitboxBurst { Vec3 orig; Vec3 expected; DWORD restoreAt; DWORD lastWrite; };
+static std::unordered_map<uintptr_t, HitboxBurst> g_hbBursts;
+
+static void TickHitboxBursts(bool restoreAll)
+{
+    if (g_hbBursts.empty()) return;
+    DWORD now = GetTickCount();
+    for (auto it = g_hbBursts.begin(); it != g_hbBursts.end();)
+    {
+        HitboxBurst& b = it->second;
+        uintptr_t prim = it->first;
+        if (!restoreAll && now < b.restoreAt)
+        {
+            // the game's physics can rewrite primitive size between frames -
+            // re-assert the burst while the window is open
+            if (PrimSane(prim) && now - b.lastWrite >= 50)
+            {
+                Vec3 cur = g_mem.Read<Vec3>(prim + OFF("Primitive", "Size"));
+                if (cur.x != b.expected.x || cur.y != b.expected.y || cur.z != b.expected.z)
+                {
+                    g_mem.Write<Vec3>(prim + OFF("Primitive", "Size"), b.expected);
+                    b.lastWrite = now;
+                }
+            }
+            ++it;
+            continue;
+        }
+        if (g_mem.IsAttached() && PrimSane(prim))
+            g_mem.Write<Vec3>(prim + OFF("Primitive", "Size"), b.orig);
+        it = g_hbBursts.erase(it);
+    }
+}
+
+static void BurstTargetHitboxes()
+{
+    if (g_cfg.hitfixMult <= 1.01f || g_players.empty()) return;
+
+    const PlayerBox* best = nullptr;
+    float bestD = 1e9f;
+    for (auto& p : g_players)
+    {
+        if (p.teammate || p.health <= 0.f || p.hbParts.empty()) continue;
+        if (p.dist > 30.f) continue;
+        if (p.dist < bestD) { bestD = p.dist; best = &p; }
+    }
+    if (!best) return;
+
+    DWORD now = GetTickCount();
+    DWORD until = now + (DWORD)g_cfg.hitfixMs;
+    int n = 0;
+    for (uintptr_t prim : best->hbParts)
+    {
+        if (!PrimSane(prim) || g_hbBursts.count(prim) || g_hitboxMap.count(prim)) continue;
+        Vec3 orig = g_mem.Read<Vec3>(prim + OFF("Primitive", "Size"));
+        if (orig.x < 0.05f || orig.y < 0.05f || orig.z < 0.05f) continue;
+        if (orig.x > 20.f || orig.y > 20.f || orig.z > 20.f) continue;
+        Vec3 exp{ orig.x * g_cfg.hitfixMult, orig.y * g_cfg.hitfixMult, orig.z * g_cfg.hitfixMult };
+        const float cap = 12.f;
+        if (exp.x > cap) exp.x = cap;
+        if (exp.y > cap) exp.y = cap;
+        if (exp.z > cap) exp.z = cap;
+        HitboxBurst b{ orig, exp, until, now };
+        g_hbBursts[prim] = b;
+        g_mem.Write<Vec3>(prim + OFF("Primitive", "Size"), exp);
+        if (++n >= 8) break;
+    }
+    if (n)
+        Log("[nyx] hitfix: burst %d hitbox parts on '%s' (%.1f st)", n, best->name.c_str(), bestD);
+}
+
 static bool LocalToolIsBow()
 {
     if (!g_mem.IsAttached()) return false;
@@ -1925,9 +2156,11 @@ static bool LocalToolIsBow()
 
 static void RunHitfix()
 {
-    bool want = g_cfg.hitfixEnabled && g_mem.IsAttached() && GameFocused();
+    TickHitboxBursts(false);
+    bool want = g_cfg.hitfixEnabled && g_mem.IsAttached() && GameFocused() && IsBedWars();
     if (!want)
     {
+        TickHitboxBursts(true);
         g_hitfixHrp = 0; g_hitfixPrim = 0; g_hitfixRefresh = 0;
         g_moveVel = {}; g_moveAngVel = {};
         s_freezing = false; s_lmbPrev = false;
@@ -2004,6 +2237,9 @@ static void RunHitfix()
             s_freezeUntil = now + (DWORD)g_cfg.hitfixMs;
             Log("[nyx] hitfix: freeze start pos=(%.1f,%.1f,%.1f)",
                 pos.x, pos.y, pos.z);
+            // the burst is the part that changes hitreg; the freeze just
+            // keeps the local character still while the swing resolves
+            BurstTargetHitboxes();
         }
     }
 
@@ -2305,6 +2541,7 @@ static void DrawWatermark(const NyxPalette& p)
     bool att = g_mem.IsAttached();
     bool aimOn = g_cfg.aimbotEnabled && g_aimbotActive;
     bool hbxOn = g_cfg.hitboxEnabled && g_hitboxActive;
+    bool kaOn = g_cfg.killauraEnabled && g_killauraActive;
 
     char msBuf[32];
     std::snprintf(msBuf, sizeof(msBuf), "%.1f ms", g_frameDt * 1000.f);
@@ -2324,7 +2561,8 @@ static void DrawWatermark(const NyxPalette& p)
         { att ? "ATTACHED" : "DETACHED", att ? grn : red }, { "  |  ", dim },
         { msBuf, dim }, { "  |  ", dim },
         { "AIMBOT ", dim }, { aimOn ? "ON" : "OFF", aimOn ? grn : dim }, { "  |  ", dim },
-        { "HITBOX ", dim }, { hbxOn ? "ON" : "OFF", hbxOn ? grn : dim },
+        { "HITBOX ", dim }, { hbxOn ? "ON" : "OFF", hbxOn ? grn : dim }, { "  |  ", dim },
+        { "KA ", dim }, { kaOn ? "ON" : "OFF", kaOn ? grn : dim },
     };
     float tw = 0.f;
     for (auto& sg : segs) tw += ImGui::CalcTextSize(sg.s).x;
@@ -2355,12 +2593,13 @@ static void DrawKeybindList(const NyxPalette& p)
     struct Row { const char* name; int vk; const char* mode; bool active; bool show; };
     Row rows[] = {
         { "Aimbot", g_cfg.aimbotKey, kActModes[g_cfg.aimbotMode], g_aimbotActive, g_cfg.aimbotEnabled },
+        { "Killaura", g_cfg.killauraKey, kActModes[g_cfg.killauraMode], g_killauraActive, g_cfg.killauraEnabled },
         { "Hitbox", g_cfg.hitboxKey, kActModes[g_cfg.hitboxMode], g_hitboxActive, g_cfg.hitboxEnabled },
         { "Fly",    g_cfg.flyKey,    "Hold", g_cfg.flyOn && key_down(g_cfg.flyKey), g_cfg.flyOn },
         { "Spin",   g_cfg.spinKey,   "Hold", g_cfg.spinOn && key_down(g_cfg.spinKey), g_cfg.spinOn },
         { "Menu",   g_cfg.menuKey,   "Toggle", false, true },
     };
-    char texts[5][64];
+    char texts[6][64];
     int n = 0;
     float maxW = 0.f;
     for (auto& r : rows)
@@ -2500,6 +2739,22 @@ static void DrawAimbotTab(const NyxPalette& p)
         ImGui::TextDisabled("Press %s to toggle aimbot", VkName(g_cfg.aimbotKey));
     ImGui::Unindent(12.f);
 
+    NyxSection("KILLAURA", &p);
+    NyxToggle("Killaura", &g_cfg.killauraEnabled, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.killauraEnabled);
+    if (NyxKeyRow("Key", "ka_key", &g_cfg.killauraKey, VkName, p)) config::Save();
+    NyxCombo("Mode##kamode", &g_cfg.killauraMode, kActModes, 3);
+    NyxSliderFloat("Range##ka", &g_cfg.killauraRange, 5.f, 60.f, "%.0f st");
+    NyxSliderFloat("FOV##ka", &g_cfg.killauraFov, 40.f, 900.f, "%.0f px");
+    NyxSliderFloat("CPS##ka", &g_cfg.killauraCps, 1.f, 30.f, "%.0f");
+    NyxToggle("Auto aim", &g_cfg.killauraAutoAim, p);
+    NyxToggle("Team check (ka)", &g_cfg.killauraTeamCheck, p);
+    NyxToggle("Health check (ka)", &g_cfg.killauraHealthCheck, p);
+    NyxToggle("Wall check (ka)", &g_cfg.killauraWallCheck, p);
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+
     NyxSection("TARGETING", &p);
     NyxToggle("Use FOV", &g_cfg.aimbotUseFov, p);
     ImGui::Indent(12.f);
@@ -2615,16 +2870,12 @@ static void DrawHitboxTab(const NyxPalette& p)
     ImGui::Indent(12.f);
     ImGui::BeginDisabled(!g_cfg.hitfixEnabled);
     NyxSliderFloat("Freeze ms", &g_cfg.hitfixMs, 40.f, 200.f, "%.0f ms");
+    NyxSliderFloat("Target burst", &g_cfg.hitfixMult, 1.f, 5.f, "%.1fx");
     ImGui::EndDisabled();
     ImGui::Unindent(12.f);
-
-    NyxSection("REACH", &p);
-    NyxToggle("Reach", &g_cfg.reachEnabled, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.reachEnabled);
-    NyxSliderFloat("Studs", &g_cfg.reachStuds, 0.f, 20.f, "%.1f st");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
+    ImGui::TextDisabled("Expands the game's own HitboxHead /");
+    ImGui::TextDisabled("HitboxBody parts on the closest enemy");
+    ImGui::TextDisabled("for the click window.");
 }
 
 static void DrawMovementTab(const NyxPalette& p)
@@ -2672,6 +2923,8 @@ static void DrawKeybindsTab(const NyxPalette& p)
     NyxSection("COMBAT BINDS", &p);
     if (NyxKeyRow("Aimbot", "binds_aim", &g_cfg.aimbotKey, VkName, p)) config::Save();
     NyxCombo("Aimbot mode##binds_aimmode", &g_cfg.aimbotMode, kActModes, 3);
+    if (NyxKeyRow("Killaura", "binds_ka", &g_cfg.killauraKey, VkName, p)) config::Save();
+    NyxCombo("Killaura mode##binds_kamode", &g_cfg.killauraMode, kActModes, 3);
     if (NyxKeyRow("Hitbox", "binds_hbx", &g_cfg.hitboxKey, VkName, p)) config::Save();
     NyxCombo("Hitbox mode##binds_hbxmode", &g_cfg.hitboxMode, kActModes, 3);
 
@@ -2687,13 +2940,14 @@ static void DrawKeybindsTab(const NyxPalette& p)
 
     // duplicate-bind warning (same VK on two features fights itself)
     const struct { const char* name; int vk; } binds[] = {
-        { "Aimbot", g_cfg.aimbotKey }, { "Hitbox", g_cfg.hitboxKey },
-        { "Fly", g_cfg.flyKey }, { "Spin", g_cfg.spinKey }, { "Menu", g_cfg.menuKey },
+        { "Aimbot", g_cfg.aimbotKey }, { "Killaura", g_cfg.killauraKey },
+        { "Hitbox", g_cfg.hitboxKey }, { "Fly", g_cfg.flyKey },
+        { "Spin", g_cfg.spinKey }, { "Menu", g_cfg.menuKey },
     };
-    for (int i = 0; i < 5; ++i)
+    for (int i = 0; i < 6; ++i)
     {
         if (binds[i].vk == 0) continue;
-        for (int j = i + 1; j < 5; ++j)
+        for (int j = i + 1; j < 6; ++j)
         {
             if (binds[j].vk == binds[i].vk)
             {
@@ -2938,8 +3192,24 @@ static void DrawMenu(const NyxPalette& p)
 
     ImGuiWindowFlags wf = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse;
     const float titleH = 44.f, sideW = 168.f;
-    ImGui::SetNextWindowSize({ 780.f, 560.f }, ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSizeConstraints({ 680.f, 480.f }, { 1100.f, 760.f });
+
+    // Size/position once per launch, ignoring imgui.ini. The old 780x560
+    // default left the last rows of the Aimbot tab under the window edge on
+    // 720p screens; this keeps the window inside the work area and gives the
+    // content child enough room to scroll cleanly.
+    static bool s_placed = false;
+    float menuW = std::min(880.f, std::max(720.f, (float)g_width * 0.68f));
+    float menuH = std::min(680.f, std::max(560.f, (float)g_height * 0.84f));
+    if (!s_placed)
+    {
+        s_placed = true;
+        ImGui::SetNextWindowSize({ menuW, menuH }, ImGuiCond_Always);
+        ImGui::SetNextWindowPos(
+            { (g_width - menuW) * 0.5f, std::max(10.f, (g_height - menuH) * 0.5f - 16.f) },
+            ImGuiCond_Always);
+    }
+    ImGui::SetNextWindowSizeConstraints({ 700.f, 500.f },
+        { std::min(1100.f, (float)g_width - 20.f), std::min(760.f, (float)g_height - 20.f) });
     ImGui::SetNextWindowBgAlpha(s_alpha);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { 0.f, 0.f });
     ImGui::Begin("##nyx_menu", nullptr, wf);
@@ -3298,10 +3568,10 @@ void Overlay::Run()
                 if (!offsets::Ready()) offsets::Fetch();
                 bool r = sdk::Resolve();
                 auto& w = sdk::Get();
-                Log("[nyx] resolve=%d ve=0x%llx dm=0x%llx ws=0x%llx pl=0x%llx lp=0x%llx offsets=%s",
-                    (int)r, (unsigned long long)w.visualEngine, (unsigned long long)w.dataModel,
-                    (unsigned long long)w.workspace, (unsigned long long)w.players,
-                    (unsigned long long)w.localPlayer, offsets::ClientVersion().c_str());
+                Log("[nyx] resolve=%d dm=0x%llx ws=0x%llx pl=0x%llx lp=0x%llx cam=0x%llx offsets=%s",
+                    (int)r, (unsigned long long)w.dataModel, (unsigned long long)w.workspace,
+                    (unsigned long long)w.players, (unsigned long long)w.localPlayer,
+                    (unsigned long long)w.camera, offsets::ClientVersion().c_str());
             }
         }
         else if (g_mem.IsAttached())
@@ -3364,20 +3634,25 @@ void Overlay::Run()
             g_itemDrops.clear();
             g_localHrpAddr = 0;
             g_hitboxActive = false;
+            g_killauraActive = false;
+            g_hbBursts.clear();
             RestoreHitboxes();
         }
 
         if (focused && (g_cfg.aimbotWallCheck || g_cfg.aimbotRaycast || g_cfg.espVisCheck))
             UpdateOccluders();
 
+        if (g_mem.IsAttached()) TickHitboxBursts(false);
+
         if (focused)
         {
             RunHitbox();
-            RunAimbot();
+            RunKillaura();
+            if (!g_killauraActive) RunAimbot();
             // input-injecting features pause while the menu has focus -
             // otherwise aim assist fights your cursor inside the GUI
             if (!g_cfg.menuVisible)
-                RunHitfix(); // diagnostics + swing-window plant
+                RunHitfix(); // swing-window plant + target hitbox burst
             RunMovement();
             RunTrigger();
             RunAntiAfk();

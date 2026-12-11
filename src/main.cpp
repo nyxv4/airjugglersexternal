@@ -61,8 +61,10 @@ static void DumpSettings()
     f << "  checks: team=" << g_cfg.aimbotTeamCheck << " knock=" << g_cfg.aimbotKnockCheck
       << " health=" << g_cfg.aimbotHealthCheck << " range=" << g_cfg.aimbotRangeCheck
       << " bedwars=" << g_cfg.bedwarsOnly << "\n";
-    f << "  combat: hitboxEsp=" << g_cfg.espHitbox << " hitfix(diag)=" << g_cfg.hitfixEnabled
-      << " reach=" << g_cfg.reachEnabled << " antiVoid=" << g_cfg.antiVoid << "\n";
+    f << "  combat: hitboxEsp=" << g_cfg.espHitbox << " hitfix=" << g_cfg.hitfixEnabled
+      << " hitfixMult=" << g_cfg.hitfixMult
+      << " killaura=" << g_cfg.killauraEnabled << " kaCps=" << g_cfg.killauraCps
+      << " antiVoid=" << g_cfg.antiVoid << "\n";
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)

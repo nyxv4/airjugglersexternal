@@ -9,3 +9,5 @@ nyx_debug.log
 imgui.ini
 internal/build/
 *.obj
+tools/*.exe
+releases/*/config/

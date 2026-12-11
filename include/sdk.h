@@ -31,8 +31,8 @@ public:
     float GetMaxHealth() const;
     uintptr_t GetTeam() const;
 
-    // replicated attributes (name -> string value); used for kit ESP etc.
-    // debug=true logs each resolution stage once (diagnostics)
+    // replicated attributes (name -> displayable value); used for kit ESP,
+    // TeamID detection and the BedWars content check
     std::vector<std::pair<std::string, std::string>> GetAttributes(bool debug = false) const;
 
     // BasePart helpers
@@ -43,20 +43,36 @@ public:
 
 namespace sdk
 {
-    // resolved once per attach
+    // resolved once per attach / refreshed every ~1.5s
     struct World
     {
-        uintptr_t visualEngine = 0;
         uintptr_t dataModel = 0;
         uintptr_t workspace = 0;
         uintptr_t players = 0;
         uintptr_t camera = 0;
         uintptr_t localPlayer = 0;
+        uintptr_t localCharacter = 0;
     };
 
-    bool Resolve();          // call after attach + offsets fetch; retries internally
+    bool Resolve();          // call after attach + offsets fetch
     const World& Get();
     std::vector<Instance> GetPlayers();
+    HWND RobloxWindow();     // PID-based, cached; title is the game name
+
+    // Snapshot of the camera + Roblox client rect. Build once per ESP frame,
+    // then project any number of points without extra RPM calls.
+    struct Projector
+    {
+        Vec3 camPos{};
+        float rot[9]{};
+        float fov = 70.f;
+        float rw = 0.f, rh = 0.f, ox = 0.f, oy = 0.f;
+        bool valid = false;
+
+        bool Init();
+        bool Project(const Vec3& world, Vec2& out) const;
+    };
+
     bool WorldToScreen(const Vec3& world, Vec2& out);
     Vec3 LocalPlayerPos();
 }

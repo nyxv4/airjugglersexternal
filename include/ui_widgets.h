@@ -126,6 +126,20 @@ inline bool NyxToggle(const char* label, bool* v, const NyxPalette& p)
     return changed;
 }
 
+// ── Label column width ─────────────────────────────────────────────────────
+// Fixed 132px clipped longer labels once FontGlobalScale was raised. Size the
+// column to the actual label, with sane min/max so rows still line up.
+inline float NyxLabelW(const char* disp)
+{
+    float avail = ImGui::GetContentRegionAvail().x;
+    float w = ImGui::CalcTextSize(disp).x + 16.f;
+    float minW = avail * 0.28f; if (minW < 90.f) minW = 90.f;
+    float maxW = avail * 0.48f; if (maxW < 120.f) maxW = 120.f;
+    if (w < minW) w = minW;
+    if (w > maxW) w = maxW;
+    return w;
+}
+
 // ── Label-left slider with right-aligned value ─────────────────────────────
 inline bool NyxSliderFloat(const char* label, float* v, float mn, float mx,
                            const char* fmt = "%.2f")
@@ -134,7 +148,7 @@ inline bool NyxSliderFloat(const char* label, float* v, float mn, float mx,
     char disp[96];
     NyxStripId(label, disp, sizeof(disp));
     float avail = ImGui::GetContentRegionAvail().x;
-    const float labelW = 132.f, valW = 58.f;
+    const float labelW = NyxLabelW(disp), valW = 58.f;
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(disp);
     ImGui::SameLine(labelW);
@@ -159,7 +173,7 @@ inline bool NyxCombo(const char* label, int* v, const char* const* items, int co
     char disp[96];
     NyxStripId(label, disp, sizeof(disp));
     float avail = ImGui::GetContentRegionAvail().x;
-    const float labelW = 132.f;
+    const float labelW = NyxLabelW(disp);
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(disp);
     ImGui::SameLine(labelW);
@@ -249,7 +263,7 @@ inline bool NyxKeyRow(const char* label, const char* id, int* vk,
     char disp[96];
     NyxStripId(label, disp, sizeof(disp));
     float avail = ImGui::GetContentRegionAvail().x;
-    const float labelW = 132.f;
+    const float labelW = NyxLabelW(disp);
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(disp);
     ImGui::SameLine(labelW);

@@ -77,9 +77,12 @@ std::string Memory::ReadString(uintptr_t address, size_t maxLen) const
 std::string Memory::ReadRobloxString(uintptr_t address) const
 {
     if (address == 0) return "";
-    int len = Read<int>(address + 0x18);
-    uintptr_t ptr = address;
-    if (len >= 16) ptr = ReadPtr(address);
+    // MSVC std::string layout: inline buffer[16] at +0, size@0x10,
+    // capacity@0x18. The old reader used capacity as the length, which
+    // worked accidentally for 1-2 char names and failed everything longer.
+    int len = Read<int>(address + 0x10);
+    int cap = Read<int>(address + 0x18);
+    uintptr_t ptr = (cap >= 16) ? ReadPtr(address) : address;
     if (ptr == 0 || len <= 0 || len > 200) return "";
     std::string out;
     out.resize(len);

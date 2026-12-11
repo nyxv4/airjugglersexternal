@@ -63,10 +63,23 @@ struct Settings
     float hitboxMult = 2.5f;
     float hitboxMaxStuds = 14.4f; // per-axis cap (bedwars-safe default)
 
-    // hit fix: plants your character while swinging so hits register
-    // consistently regardless of ping/fps
+    // hit fix: plants your character while swinging and gives the closest
+    // target's BedWars hitbox parts a short burst so the swing ray lands
     bool hitfixEnabled = false;
-    float hitfixMs = 100.f;     // ms to hold the CFrame freeze after click
+    float hitfixMs = 100.f;     // ms to hold the freeze + burst after click
+    float hitfixMult = 2.0f;    // burst multiplier applied to target hitboxes
+
+    // killaura: snap to the nearest valid target and click for you
+    bool killauraEnabled = false;
+    int killauraKey = 0x4B;      // K
+    int killauraMode = 1;        // toggle
+    float killauraRange = 22.f;  // studs
+    float killauraFov = 260.f;   // px radius around crosshair
+    float killauraCps = 12.f;    // clicks per second
+    bool killauraTeamCheck = true;
+    bool killauraHealthCheck = true;
+    bool killauraWallCheck = false;
+    bool killauraAutoAim = true; // snap to the target before clicking
 
     // target priority: 0 = crosshair, 1 = nearest, 2 = lowest hp, 3 = none
     int aimbotSort = 0;
@@ -76,11 +89,6 @@ struct Settings
     // anti-void: teleport back up if you fall too far below your peak
     bool antiVoid = false;
     float antiVoidDist = 40.f;  // studs below peak before rescue
-
-    // reach: brief position lunge toward the target on click frames so
-    // swings connect past normal range without breaking hitreg
-    bool reachEnabled = false;
-    float reachStuds = 4.f;
 
     // misc
     bool streamproof = true;
