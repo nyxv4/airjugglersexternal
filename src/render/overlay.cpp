@@ -1469,21 +1469,73 @@ static void RunAimbot()
             RayBlocked(eye, { best->rootWorld.x, best->rootWorld.y + 1.f, best->rootWorld.z });
     }
 
-    // frame-rate independent pull (smoothing = fraction per 60fps frame)
     float dt = std::clamp(g_frameDt, 0.001f, 0.05f);
-    float sX = g_cfg.aimbotSmoothing ? g_cfg.aimbotSmoothX : 1.f;
-    float sY = g_cfg.aimbotSmoothing ? g_cfg.aimbotSmoothY : 1.f;
-    float fx = 1.f - std::pow(1.f - sX, dt * 60.f);
-    float fy = 1.f - std::pow(1.f - sY, dt * 60.f);
 
-    float shakeTx = tx, shakeTy = ty;
+    // shake offset: figure-8 oscillator / random jitter / slow drift,
+    // with an optional low-pass ("shake smoothing") so random mode
+    // wanders smoothly instead of snapping pixel-to-pixel
+    static float shX = 0.f, shY = 0.f;
+    float rawShX = 0.f, rawShY = 0.f;
     if (g_cfg.aimbotShake)
     {
-        shakeTx += (float)(std::sin(g_shakeTimer * 7.3) * g_cfg.aimbotShakeX);
-        shakeTy += (float)(std::cos(g_shakeTimer * 11.1) * g_cfg.aimbotShakeY);
+        float t = (float)g_shakeTimer * g_cfg.aimbotShakeSpeed;
+        switch (g_cfg.aimbotShakeMode)
+        {
+        case 1: // random
+            rawShX = (Rand01() * 2.f - 1.f) * g_cfg.aimbotShakeX;
+            rawShY = (Rand01() * 2.f - 1.f) * g_cfg.aimbotShakeY;
+            break;
+        case 2: // drift (slow ellipse)
+            rawShX = std::sin(t * 0.9f) * g_cfg.aimbotShakeX;
+            rawShY = std::sin(t * 0.9f + 1.3f) * g_cfg.aimbotShakeY;
+            break;
+        default: // figure-8 (Lissajous)
+            rawShX = std::sin(t * 7.3f) * g_cfg.aimbotShakeX;
+            rawShY = std::cos(t * 11.1f) * g_cfg.aimbotShakeY;
+            break;
+        }
+        float k = g_cfg.aimbotShakeSmooth;
+        if (k > 0.01f)
+        {
+            float a = 1.f - std::pow(k, dt * 60.f);
+            shX += (rawShX - shX) * a;
+            shY += (rawShY - shY) * a;
+        }
+        else { shX = rawShX; shY = rawShY; }
     }
-    float mx = (shakeTx - cx) * fx * g_cfg.aimbotSpeed;
-    float my = (shakeTy - cy) * fy * g_cfg.aimbotSpeed;
+    else { shX = 0.f; shY = 0.f; }
+
+    float dx = (tx + shX) - cx, dy = (ty + shY) - cy;
+    float dist = sqrtf(dx * dx + dy * dy);
+    if (dist <= g_cfg.aimbotDeadzone) return; // close enough: don't jitter/spiral
+
+    float mx, my;
+    if (g_cfg.aimbotSmoothMode == 1 && g_cfg.aimbotSmoothing)
+    {
+        // linear: constant capped step toward the target (px per 60fps frame)
+        float maxMove = g_cfg.aimbotMaxStep * (dt * 60.f) * g_cfg.aimbotSpeed;
+        float step = std::min(dist, maxMove);
+        mx = dx / dist * step;
+        my = dy / dist * step;
+    }
+    else
+    {
+        // exponential (and ease-out variant): frame-rate independent pull,
+        // smoothing = fraction pulled per 60fps frame. Ease-out scales the
+        // fraction down as you close in, killing near-target oscillation.
+        float sX = g_cfg.aimbotSmoothing ? g_cfg.aimbotSmoothX : 1.f;
+        float sY = g_cfg.aimbotSmoothing ? g_cfg.aimbotSmoothY : 1.f;
+        float fx = 1.f - std::pow(1.f - sX, dt * 60.f);
+        float fy = 1.f - std::pow(1.f - sY, dt * 60.f);
+        if (g_cfg.aimbotSmoothMode == 2 && g_cfg.aimbotSmoothing)
+        {
+            float scale = 0.35f + 0.65f * (dist / (dist + 120.f));
+            fx *= scale;
+            fy *= scale;
+        }
+        mx = dx * fx * g_cfg.aimbotSpeed;
+        my = dy * fy * g_cfg.aimbotSpeed;
+    }
 
     if (g_cfg.aimbotHuman)
     {
@@ -1544,8 +1596,23 @@ static void RunKillaura()
         if (g_cfg.killauraHealthCheck && p.health <= 0.f) continue;
         if (p.dist > g_cfg.killauraRange) continue;
 
+        // lead the target by its velocity: the click lands ~90ms after the
+        // snap (input + ping), so aim where the head will be, not where it
+        // was - clicking the stale position is what drops registered hits
+        // against strafing targets
+        Vec3 aimWorld{
+            p.headWorld.x + p.headVel.x * 0.09f,
+            p.headWorld.y + p.headVel.y * 0.09f,
+            p.headWorld.z + p.headVel.z * 0.09f };
+        if (g_cfg.aimbotPrediction)
+        {
+            float t = g_cfg.aimbotPredMs / 1000.f;
+            aimWorld.x += p.headVel.x * t;
+            aimWorld.y += p.headVel.y * t;
+            aimWorld.z += p.headVel.z * t;
+        }
         Vec2 hs;
-        if (!sdk::WorldToScreen(p.headWorld, hs) || hs.x == -1.f) continue;
+        if (!sdk::WorldToScreen(aimWorld, hs) || hs.x == -1.f) continue;
         float dx = hs.x - cx, dy = hs.y - cy;
         float d = sqrtf(dx * dx + dy * dy);
         if (d > g_cfg.killauraFov) continue;
@@ -1623,14 +1690,14 @@ static void RestoreHitboxes()
     g_hitboxMap.clear();
 }
 
-struct HitboxBurst { Vec3 orig{}, expected{}; DWORD restoreAt = 0, lastWrite = 0; };
+struct HitboxBurst { Vec3 orig{}, expected{}, restore{}; DWORD restoreAt = 0, lastWrite = 0; };
 static std::unordered_map<uintptr_t, HitboxBurst> g_hbBursts; // prim -> burst
 
 static void RestoreHitboxBursts()
 {
     if (g_mem.IsAttached())
         for (auto& [prim, b] : g_hbBursts)
-            if (PrimSane(prim)) g_mem.Write<Vec3>(prim + OFF("Primitive", "Size"), b.orig);
+            if (PrimSane(prim)) g_mem.Write<Vec3>(prim + OFF("Primitive", "Size"), b.restore);
     g_hbBursts.clear();
 }
 
@@ -1657,7 +1724,7 @@ static void TickHitboxBursts(bool restoreAll)
             continue;
         }
         if (g_mem.IsAttached() && PrimSane(prim))
-            g_mem.Write<Vec3>(prim + OFF("Primitive", "Size"), b.orig);
+            g_mem.Write<Vec3>(prim + OFF("Primitive", "Size"), b.restore);
         it = g_hbBursts.erase(it);
     }
 }
@@ -1774,9 +1841,11 @@ static void RunHitbox()
 }
 
 // ---------------------------------------------------------------- hitfix --
-// On each fresh LMB click: plant the local HRP (position + rotation written
-// back every frame for hitfixMs) and burst-expand the closest enemy's
-// Hitbox* parts for the same window. Freeze writes are ownership-checked.
+// On each fresh LMB click: plant the local HRP (linear velocity zeroed
+// every frame for hitfixMs - v55, replacing v54's position+rotation pin
+// which broke swing direction while turning) and burst-expand the closest
+// enemy's Hitbox* parts for the same window, composing over the expander.
+// Writes are ownership-checked.
 static void BurstTargetHitboxes()
 {
     if (g_cfg.hitfixMult <= 1.01f || g_players.empty()) return;
@@ -1786,7 +1855,7 @@ static void BurstTargetHitboxes()
     for (auto& p : g_players)
     {
         if (p.teammate || p.health <= 0.f || p.hitPrims.empty()) continue;
-        if (p.dist > 30.f) continue;
+        if (p.dist > 45.f) continue;
         if (p.dist < bestD) { bestD = p.dist; best = &p; }
     }
     if (!best) return;
@@ -1797,16 +1866,27 @@ static void BurstTargetHitboxes()
     for (uintptr_t prim : best->hitPrims)
     {
         if (!PrimSane(prim) || g_hbBursts.count(prim)) continue;
-        bool ownedByExpander = false;
-        for (auto& [part, e] : g_hitboxMap) if (e.prim == prim) { ownedByExpander = true; break; }
-        if (ownedByExpander) continue;
-        Vec3 orig = g_mem.Read<Vec3>(prim + OFF("Primitive", "Size"));
-        if (orig.x < 0.05f || orig.y < 0.05f || orig.z < 0.05f) continue;
-        if (orig.x > 20.f || orig.y > 20.f || orig.z > 20.f) continue;
-        Vec3 exp{ std::min(orig.x * g_cfg.hitfixMult, 12.f),
-                  std::min(orig.y * g_cfg.hitfixMult, 12.f),
-                  std::min(orig.z * g_cfg.hitfixMult, 12.f) };
-        g_hbBursts[prim] = HitboxBurst{ orig, exp, until, now };
+        // Compose with the expander instead of skipping its parts (v54
+        // skipped them, so with the expander on hitfix's burst did nothing
+        // and only its freeze - which hurt registration - actually ran).
+        // Base = the size the part will have after the window (expanded
+        // size if the expander owns it, else the live size); the burst
+        // multiplies THAT, and restore goes back to that base.
+        Vec3 base{};
+        bool haveBase = false;
+        for (auto& [part, e] : g_hitboxMap)
+            if (e.prim == prim) { base = e.expected; haveBase = true; break; }
+        Vec3 cur = g_mem.Read<Vec3>(prim + OFF("Primitive", "Size"));
+        if (!haveBase) base = cur;
+        if (base.x < 0.05f || base.y < 0.05f || base.z < 0.05f) continue;
+        if (base.x > 50.f || base.y > 50.f || base.z > 50.f) continue;
+        if (cur.x < 0.05f || cur.x > 50.f) continue;
+        Vec3 exp{
+            std::min(base.x * g_cfg.hitfixMult, std::max(12.f, base.x)),
+            std::min(base.y * g_cfg.hitfixMult, std::max(12.f, base.y)),
+            std::min(base.z * g_cfg.hitfixMult, std::max(12.f, base.z)) };
+        if (exp.x <= base.x && exp.y <= base.y && exp.z <= base.z) continue; // nothing to gain
+        g_hbBursts[prim] = HitboxBurst{ cur, exp, base, until, now };
         g_mem.Write<Vec3>(prim + OFF("Primitive", "Size"), exp);
         if (++n >= 8) break;
     }
@@ -1828,9 +1908,6 @@ static void RunHitfix()
     static bool s_lmbPrev = false;
     static bool s_freezing = false;
     static DWORD s_freezeUntil = 0;
-    static Vec3 s_frozenPos{};
-    struct Rot9 { float m[9]; };
-    static Rot9 s_frozenRot{};
 
     if (!want)
     {
@@ -1860,17 +1937,9 @@ static void RunHitfix()
 
     if (rising)
     {
-        Vec3 pos = g_mem.Read<Vec3>(prim + OFF("Primitive", "Position"));
-        Rot9 rot{};
-        g_mem.Read(prim + OFF("Primitive", "Rotation"), &rot, sizeof(rot));
-        if (pos.x != 0.f || pos.y != 0.f || pos.z != 0.f)
-        {
-            s_frozenPos = pos;
-            s_frozenRot = rot;
-            s_freezing = true;
-            s_freezeUntil = now + (DWORD)g_cfg.hitfixMs;
-            BurstTargetHitboxes();
-        }
+        s_freezing = true;
+        s_freezeUntil = now + (DWORD)g_cfg.hitfixMs;
+        BurstTargetHitboxes();
     }
 
     if (s_freezing)
@@ -1878,8 +1947,15 @@ static void RunHitfix()
         if (now >= s_freezeUntil) { s_freezing = false; return; }
         if (g_mem.ReadPtr(hrp + OFF("BasePart", "Primitive")) != prim)
         { s_freezing = false; return; }
-        g_mem.Write<Vec3>(prim + OFF("Primitive", "Position"), s_frozenPos);
-        g_mem.Write<Rot9>(prim + OFF("Primitive", "Rotation"), s_frozenRot);
+        // v55 plant: zero linear velocity instead of writing position +
+        // rotation back every frame. The v54 freeze pinned your facing to
+        // the click instant while the camera kept turning, so swing rays
+        // launched along a stale direction and hits stopped registering;
+        // position writes also fought replication (rubber-band on release).
+        // Zeroing velocity kills momentum for the window, leaves facing
+        // and position to the game, and movement resumes naturally after.
+        uintptr_t velOff = OFF("Primitive", "AssemblyLinearVelocity");
+        if (velOff) g_mem.Write<Vec3>(prim + velOff, { 0.f, 0.f, 0.f });
     }
 }
 
@@ -2262,7 +2338,7 @@ static void DrawAimbotTab(const NyxPalette& p)
     ImGui::BeginDisabled(!g_cfg.killauraEnabled);
     if (NyxKeyRow("Key", "ka_key", &g_cfg.killauraKey, VkName, p)) config::Save();
     NyxCombo("Mode##kamode", &g_cfg.killauraMode, kActModes, 3);
-    NyxSliderFloat("Range##ka", &g_cfg.killauraRange, 5.f, 30.f, "%.0f st");
+    NyxSliderFloat("Hitreg range##ka", &g_cfg.killauraRange, 5.f, 60.f, "%.0f st");
     NyxSliderFloat("FOV##ka", &g_cfg.killauraFov, 40.f, 900.f, "%.0f px");
     NyxSliderFloat("CPS##ka", &g_cfg.killauraCps, 1.f, 20.f, "%.0f");
     NyxToggle("Auto aim", &g_cfg.killauraAutoAim, p);
@@ -2281,6 +2357,7 @@ static void DrawAimbotTab(const NyxPalette& p)
     NyxSliderFloat("FOV##aim", &g_cfg.aimbotFov, 10.f, 500.f, "%.0f px");
     ImGui::EndDisabled();
     NyxToggle("Draw FOV circle", &g_cfg.aimbotDrawFov, p);
+    ImGui::TextDisabled("Off = no circle on screen (FOV limit still applies).");
     const char* fcols[] = { "Accent", "White", "Black" };
     ImGui::BeginDisabled(!g_cfg.aimbotDrawFov);
     NyxCombo("FOV color##fc", &g_cfg.aimbotFovColor, fcols, 3);
@@ -2293,11 +2370,24 @@ static void DrawAimbotTab(const NyxPalette& p)
     NyxSection("SMOOTHING", &p);
     NyxToggle("Smoothing", &g_cfg.aimbotSmoothing, p);
     ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.aimbotSmoothing);
+    const char* smoothModes[] = { "Exponential", "Linear step", "Ease-out" };
+    NyxCombo("Smooth mode##smode", &g_cfg.aimbotSmoothMode, smoothModes, 3);
+    ImGui::BeginDisabled(!g_cfg.aimbotSmoothing || g_cfg.aimbotSmoothMode == 1);
     NyxSliderFloat("Smooth X", &g_cfg.aimbotSmoothX, 0.01f, 1.f, "%.2f");
     NyxSliderFloat("Smooth Y", &g_cfg.aimbotSmoothY, 0.01f, 1.f, "%.2f");
     ImGui::EndDisabled();
-    NyxSliderFloat("Speed##aim", &g_cfg.aimbotSpeed, 0.1f, 3.f, "%.1fx");
+    ImGui::BeginDisabled(g_cfg.aimbotSmoothMode != 1);
+    NyxSliderFloat("Max step##maxstep", &g_cfg.aimbotMaxStep, 2.f, 120.f, "%.0f px");
+    ImGui::EndDisabled();
+    if (g_cfg.aimbotSmoothMode == 1)
+        ImGui::TextDisabled("Linear: moves at most Max step px/frame toward target.");
+    else if (g_cfg.aimbotSmoothMode == 2)
+        ImGui::TextDisabled("Ease-out: full pull far away, gentler up close.");
+    else
+        ImGui::TextDisabled("Exponential: frame-rate independent pull.");
+    NyxSliderFloat("Aim speed", &g_cfg.aimbotSpeed, 0.1f, 5.f, "%.1fx");
+    NyxSliderFloat("Deadzone##dz", &g_cfg.aimbotDeadzone, 0.f, 15.f, "%.0f px");
+    ImGui::TextDisabled("Deadzone: stop moving when within this many px of target.");
     ImGui::Unindent(12.f);
 
     NyxSection("HUMANIZATION", &p);
@@ -2305,9 +2395,14 @@ static void DrawAimbotTab(const NyxPalette& p)
     NyxToggle("Shake", &g_cfg.aimbotShake, p);
     ImGui::Indent(12.f);
     ImGui::BeginDisabled(!g_cfg.aimbotShake);
+    const char* shakeModes[] = { "Figure-8", "Random", "Drift" };
+    NyxCombo("Shake mode##shmode", &g_cfg.aimbotShakeMode, shakeModes, 3);
     NyxSliderFloat("Shake X", &g_cfg.aimbotShakeX, 0.f, 10.f, "%.1f");
     NyxSliderFloat("Shake Y", &g_cfg.aimbotShakeY, 0.f, 10.f, "%.1f");
+    NyxSliderFloat("Shake speed##shspeed", &g_cfg.aimbotShakeSpeed, 0.1f, 4.f, "%.1fx");
+    NyxSliderFloat("Shake smoothing##shsmooth", &g_cfg.aimbotShakeSmooth, 0.f, 0.95f, "%.2f");
     ImGui::EndDisabled();
+    ImGui::TextDisabled("Shake smoothing filters the shake (Random mode wanders smoothly).");
     ImGui::Unindent(12.f);
     NyxToggle("Prediction", &g_cfg.aimbotPrediction, p);
     ImGui::Indent(12.f);

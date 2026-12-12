@@ -48,6 +48,18 @@ struct Settings
     bool aimbotShake = false;
     bool aimbotPrediction = false;
     float aimbotPredMs = 150.f;
+    // smoothing modes: 0 = exponential (frame-rate independent lerp),
+    // 1 = linear with a capped step (MaxStep px per 60fps frame),
+    // 2 = ease-out (exponential that gentles as you get close)
+    int aimbotSmoothMode = 0;
+    float aimbotMaxStep = 25.f;     // px per 60fps frame, linear mode
+    float aimbotDeadzone = 0.f;     // px: don't move when this close to target
+    // shake modes: 0 = figure-8 (Lissajous), 1 = random jitter,
+    // 2 = slow drift; speed scales the oscillator, smoothing low-pass
+    // filters the shake offset so random mode wanders instead of snapping
+    int aimbotShakeMode = 0;
+    float aimbotShakeSpeed = 1.f;   // 0.1-4x oscillator speed
+    float aimbotShakeSmooth = 0.f;  // 0 = raw, 0.95 = heavily smoothed
     bool aimbotWallCheck = false; // occlusion test vs cached map geometry
     // activation modes: 0 = hold key, 1 = toggle key, 2 = always on
     int aimbotMode = 1;
@@ -73,7 +85,7 @@ struct Settings
     bool killauraEnabled = false;
     int killauraKey = 0x4B;      // K
     int killauraMode = 1;        // toggle
-    float killauraRange = 15.f;  // studs (bedwars sword reach is ~14.4)
+    float killauraRange = 36.f;  // studs: hitreg distance (36 = tuned vs 34 manual)
     float killauraFov = 260.f;   // px radius around crosshair
     float killauraCps = 12.f;    // clicks per second
     bool killauraTeamCheck = true;
@@ -121,7 +133,7 @@ struct Settings
 
 extern Settings g_cfg;
 
-inline const char* NYX_VERSION = "54";
+inline const char* NYX_VERSION = "55";
 
 namespace config
 {
