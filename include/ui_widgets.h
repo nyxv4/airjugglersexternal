@@ -183,17 +183,27 @@ inline float NyxLabelW(const char* disp)
     return w;
 }
 
-// Draw a label ellipsized to its column, vertically centred on the frame.
-static inline void NyxDrawLabel(const char* disp, float labelW)
+// Row layout helper: draw the label as a real text item, then position the
+// cursor at (rowStart + labelW) on the SAME line for the widget. Absolute
+// positioning is deliberate - SameLine(labelW) measures from the window
+// edge (not the content edge, so widgets overlapped labels by the padding
+// width) and SameLine after a non-item label jumps to the previous line
+// (v53 bug: Key/Mode labels stacked while their widgets rendered a row up,
+// so settings couldn't be changed where the labels were).
+static inline ImVec2 NyxRowLabel(const char* disp, float labelW)
 {
+    ImVec2 rowStart = ImGui::GetCursorScreenPos();
     char edisp[96];
     NyxEllipsize(disp, std::max(16.f, labelW - 4.f), edisp, sizeof(edisp));
-    ImVec2 pos = ImGui::GetCursorScreenPos();
-    float fh = ImGui::GetFrameHeight();
-    float lh = ImGui::GetTextLineHeight();
-    ImGui::GetWindowDrawList()->AddText(
-        { pos.x, pos.y + (fh - lh) * 0.5f + 1.f },
-        ImGui::GetColorU32(ImGuiCol_Text), edisp);
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(edisp);
+    ImGui::SetCursorScreenPos({ rowStart.x + labelW, rowStart.y });
+    return rowStart;
+}
+
+static inline void NyxDrawLabel(const char* disp, float labelW)
+{
+    (void)NyxRowLabel(disp, labelW);
 }
 
 // ── Label-left slider with right-aligned value ─────────────────────────────
@@ -210,8 +220,7 @@ inline bool NyxSliderFloat(const char* label, float* v, float mn, float mx,
     std::snprintf(buf, sizeof(buf), fmt, *v);
     const float valW = ImGui::CalcTextSize(buf).x + 8.f; // sized, not fixed 58px
 
-    NyxDrawLabel(disp, labelW);
-    ImGui::SameLine(labelW);
+    NyxRowLabel(disp, labelW);
     float sliderW = avail - labelW - valW - ImGui::GetStyle().ItemSpacing.x;
     if (sliderW < 70.f) sliderW = 70.f;
     ImGui::SetNextItemWidth(sliderW);
@@ -232,8 +241,7 @@ inline bool NyxCombo(const char* label, int* v, const char* const* items, int co
     NyxStripId(label, disp, sizeof(disp));
     float avail = ImGui::GetContentRegionAvail().x;
     const float labelW = NyxLabelW(disp);
-    NyxDrawLabel(disp, labelW);
-    ImGui::SameLine(labelW);
+    NyxRowLabel(disp, labelW);
     float w = avail - labelW - ImGui::GetStyle().ItemSpacing.x;
     if (w < 90.f) w = 90.f;
     ImGui::SetNextItemWidth(w);
@@ -320,8 +328,7 @@ inline bool NyxKeyRow(const char* label, const char* id, int* vk,
     NyxStripId(label, disp, sizeof(disp));
     float avail = ImGui::GetContentRegionAvail().x;
     const float labelW = NyxLabelW(disp);
-    NyxDrawLabel(disp, labelW);
-    ImGui::SameLine(labelW);
+    NyxRowLabel(disp, labelW);
     float w = avail - labelW - ImGui::GetStyle().ItemSpacing.x;
     if (w < 90.f) w = 90.f;
     ImGui::SetNextItemWidth(w);

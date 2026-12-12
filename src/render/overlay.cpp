@@ -1713,6 +1713,14 @@ static void ScanHitboxParts()
         scanChar(cp.character);
     }
     for (auto& n : g_npcs) scanChar(n.model);
+
+    static size_t lastCount = 0;
+    if (g_hitboxMap.size() != lastCount)
+    {
+        lastCount = g_hitboxMap.size();
+        Log("[nyx] hitbox: captured %zu parts (mult=%.1f cap=%.1f st)", lastCount,
+            g_cfg.hitboxMult, g_cfg.hitboxMaxStuds);
+    }
 }
 
 static void RunHitbox()
@@ -1732,7 +1740,17 @@ static void RunHitbox()
     g_hitboxActive = true;
 
     DWORD now = GetTickCount();
-    if (g_hitboxMap.empty()) ScanHitboxParts();
+    if (g_hitboxMap.empty())
+    {
+        ScanHitboxParts();
+        static DWORD lastEmptyLog = 0;
+        if (g_hitboxMap.empty() && now - lastEmptyLog > 5000)
+        {
+            lastEmptyLog = now;
+            Log("[nyx] hitbox: active but 0 parts captured (players=%zu npcs=%zu) - toggle off/on in a match",
+                g_cache.size(), g_npcs.size());
+        }
+    }
 
     for (auto it = g_hitboxMap.begin(); it != g_hitboxMap.end();)
     {
@@ -2527,8 +2545,7 @@ static void DrawConfigTab(const NyxPalette& p)
     ImGui::BeginDisabled(!g_cfg.accentOverride);
     {
         float labelW = NyxLabelW("Accent color");
-        NyxDrawLabel("Accent color", labelW);
-        ImGui::SameLine(labelW);
+        NyxRowLabel("Accent color", labelW);
         ImGui::ColorEdit3("##accent", g_cfg.accent,
             ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel);
         ImGui::SameLine();
@@ -2840,8 +2857,10 @@ static void DrawMenu(const NyxPalette& p)
     // sidebar footer status, anchored by line heights (not fixed pixels)
     {
         float footerH = lh * 4.f + 22.f + ImGui::GetStyle().ItemSpacing.y * 4.f;
-        float availH = ImGui::GetContentRegionAvail().y;
-        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + std::max(0.f, availH - footerH));
+        // anchor to the child's bottom edge (local coords) so the last
+        // line can never spill past the window border when tabs are tall
+        float targetY = ImGui::GetWindowHeight() - ImGui::GetStyle().WindowPadding.y - footerH;
+        if (ImGui::GetCursorPosY() < targetY) ImGui::SetCursorPosY(targetY);
         bool att = g_mem.IsAttached();
         ImDrawList* sdl = ImGui::GetWindowDrawList();
         ImVec2 cur = ImGui::GetCursorScreenPos();

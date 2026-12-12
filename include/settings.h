@@ -121,7 +121,7 @@ struct Settings
 
 extern Settings g_cfg;
 
-inline const char* NYX_VERSION = "53";
+inline const char* NYX_VERSION = "54";
 
 namespace config
 {
