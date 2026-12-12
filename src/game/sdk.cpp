@@ -167,6 +167,48 @@ static std::string ReadAttrValue(uintptr_t addr)
 
 void NyxAttrDebug(const char* fmt, ...);
 
+// Try to parse one component as the replicated-attributes store.
+// v53: the component id for attributes keeps moving between client builds
+// (11 on older clients, 9 on version-70bb79661b974de9 - verified live), so
+// hardcoding it silently returned zero attributes, which killed kit ESP,
+// TeamID team checks and Bedwars content detection all at once. Instead we
+// try the known ids first, then every component, and keep whichever parse
+// yields the most printable keys. The winning id is cached for the session.
+static int s_attrCompId = -1;
+
+static bool TryParseAttrComp(uintptr_t comp, bool mapLayout,
+                             std::vector<std::pair<std::string, std::string>>& out)
+{
+    if (!comp || comp < 0x10000) return false;
+    uintptr_t entries;
+    int len;
+    if (mapLayout)
+    {
+        entries = g_mem.ReadPtr(comp + AttrOff::MapAttributes);
+        len     = (int)g_mem.Read<uint32_t>(comp + AttrOff::MapLength);
+    }
+    else
+    {
+        entries = g_mem.ReadPtr(comp + AttrOff::ArrAttributes);
+        len     = (int)g_mem.Read<uint32_t>(comp + AttrOff::ArrLength);
+    }
+    if (!entries || entries < 0x10000 || len <= 0 || len > AttrOff::MaxAttrs) return false;
+
+    std::vector<std::pair<std::string, std::string>> cand;
+    for (int i = 0; i < len; i++)
+    {
+        uintptr_t e = entries + (uintptr_t)i * AttrOff::AttrSize;
+        uintptr_t keyPtr = g_mem.ReadPtr(e + AttrOff::AttrKey);
+        if (keyPtr < 0x10000) continue;
+        std::string key = g_mem.ReadString(keyPtr, 96);
+        if (!AttrPrintable(key)) continue;
+        cand.emplace_back(key, ReadAttrValue(e + AttrOff::AttrValue));
+    }
+    if (cand.size() < 2) return false;
+    out = std::move(cand);
+    return true;
+}
+
 std::vector<std::pair<std::string, std::string>> Instance::GetAttributes(bool debug) const
 {
     std::vector<std::pair<std::string, std::string>> out;
@@ -180,43 +222,54 @@ std::vector<std::pair<std::string, std::string>> Instance::GetAttributes(bool de
     if (debug) NyxAttrDebug("  vec start=%llx end=%llx", (unsigned long long)start, (unsigned long long)end);
     if (!start || end <= start || end - start > 0x10000) return out;
 
-    uintptr_t attrs = 0;
-    for (uintptr_t e = start; e < end; e += AttrOff::EntrySize)
+    struct CompRef { uint16_t id; uintptr_t comp; };
+    CompRef comps[32];
+    int nComp = 0;
+    for (uintptr_t e = start; e < end && nComp < 32; e += AttrOff::EntrySize)
     {
         uint16_t id = g_mem.Read<uint16_t>(e + 8);
         uintptr_t comp = g_mem.ReadPtr(e);
         if (debug) NyxAttrDebug("  entry=%llx comp=%llx id=%u", (unsigned long long)e, (unsigned long long)comp, (unsigned)id);
-        if (id == AttrOff::ComponentIdAttrs) { attrs = comp; break; }
+        comps[nComp++] = { id, comp };
     }
-    if (!attrs) return out;
 
-    bool isMap = g_mem.Read<uint8_t>(attrs + AttrOff::IsMap) != 0;
-    uintptr_t entries; int len;
-    if (isMap)
-    {
-        entries = g_mem.ReadPtr(attrs + AttrOff::MapAttributes);
-        len     = (int)g_mem.Read<uint32_t>(attrs + AttrOff::MapLength);
-    }
-    else
-    {
-        entries = g_mem.ReadPtr(attrs + AttrOff::ArrAttributes);
-        len     = (int)g_mem.Read<uint32_t>(attrs + AttrOff::ArrLength);
-    }
-    if (debug)
-        NyxAttrDebug("attrcomp=%llx isMap=%d len=%d entries=%llx",
-                     (unsigned long long)attrs, (int)isMap, len, (unsigned long long)entries);
-    if (!entries || len <= 0 || len > AttrOff::MaxAttrs) return out;
+    auto tryComp = [&](uintptr_t comp) -> bool {
+        if (TryParseAttrComp(comp, true, out)) return true;
+        return TryParseAttrComp(comp, false, out);
+    };
 
-    for (int i = 0; i < len; i++)
+    // 1) cached winning id, then historically-known ids - fast path
+    const uint16_t preferred[] = { 9, 11 };
+    if (s_attrCompId >= 0)
+        for (auto& c : comps)
+            if ((int)c.id == s_attrCompId && tryComp(c.comp)) return out;
+    for (uint16_t pid : preferred)
+        for (auto& c : comps)
+            if (c.id == pid && tryComp(c.comp))
+            {
+                s_attrCompId = pid;
+                return out;
+            }
+
+    // 2) full scan: whichever component parses as attributes with the
+    //    most keys wins (and becomes the cached id if it has one)
+    std::vector<std::pair<std::string, std::string>> best;
+    int bestId = -1;
+    for (auto& c : comps)
     {
-        uintptr_t e = entries + (uintptr_t)i * AttrOff::AttrSize;
-        uintptr_t keyPtr = g_mem.ReadPtr(e + AttrOff::AttrKey);
-        if (keyPtr < 0x10000) continue;
-        std::string key = g_mem.ReadString(keyPtr, 96);
-        if (!AttrPrintable(key)) continue;
-        std::string val = ReadAttrValue(e + AttrOff::AttrValue);
-        if (debug) NyxAttrDebug("    key='%s' val='%s'", key.c_str(), val.c_str());
-        out.emplace_back(key, val);
+        std::vector<std::pair<std::string, std::string>> cand;
+        bool ok = TryParseAttrComp(c.comp, true, cand) || TryParseAttrComp(c.comp, false, cand);
+        if (ok && cand.size() > best.size())
+        {
+            best = std::move(cand);
+            bestId = c.id;
+        }
+    }
+    if (!best.empty())
+    {
+        if (bestId >= 0) s_attrCompId = bestId;
+        if (debug) NyxAttrDebug("attrcomp id=%d keys=%zu (autodetected)", bestId, best.size());
+        return best;
     }
     return out;
 }
@@ -316,7 +369,7 @@ namespace sdk
 
         // Dynamic offsets. Once found, install overrides so every existing
         // OFF("Player","ModelInstance") / OFF("Player","Team") call works.
-        if (!s_modelOff || !s_modelPlayer)
+        if (!s_modelOff || s_modelPlayer != lp)
         {
             uintptr_t found = DetectModelOffset(lp);
             if (found) { s_modelOff = found; s_modelPlayer = lp; }
@@ -325,15 +378,21 @@ namespace sdk
             offsets::SetOverride("Player", "ModelInstance", s_modelOff);
         else
         {
-            // Known current-version fallback; detection will retry next tick.
+            // Known current-version fallback. Record the player we tried it
+            // on so Resolve doesn't redo the expensive offset scan (72
+            // candidates x child walks) every 1.5s; a real re-attach or a
+            // new local player re-runs detection.
             s_modelOff = 0x2d0;
+            s_modelPlayer = lp;
             offsets::SetOverride("Player", "ModelInstance", s_modelOff);
         }
 
         if (!s_teamOff)
         {
             uintptr_t found = DetectTeamOffset(lp);
-            if (found) offsets::SetOverride("Player", "Team", found);
+            // cache the result (the old code never stored it, so the scan
+            // re-ran on every Resolve - 1.5s - forever)
+            if (found) { s_teamOff = found; offsets::SetOverride("Player", "Team", found); }
         }
 
         uintptr_t localChar = g_mem.ReadPtr(lp + s_modelOff);

@@ -65,6 +65,8 @@ static void DumpSettings()
       << " hitfixMult=" << g_cfg.hitfixMult
       << " killaura=" << g_cfg.killauraEnabled << " kaCps=" << g_cfg.killauraCps
       << " antiVoid=" << g_cfg.antiVoid << "\n";
+    f << "  hud: enabled=" << g_cfg.hudEnabled << " watermark=" << g_cfg.watermark
+      << " keybinds=" << g_cfg.keybindList << " uiScale=" << g_cfg.uiScale << "\n";
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)

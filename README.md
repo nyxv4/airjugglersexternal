@@ -54,7 +54,13 @@ Or open the folder in Visual Studio and build `Release|x64`.
 3. `INSERT` toggles the menu. `END` closes the app.
 4. Config is saved to `config/nyx.cfg` on exit.
 
-## Features (v50)
+## Features (v53)
+
+- **On-screen HUD master toggle** (Config → ON-SCREEN HUD): hides/shows the
+  watermark pill, keybind list, FOV circle and debug ray drawn over the game;
+  watermark/keybind list also have individual toggles
+- Cleaned-up menu: font-relative row heights (no more cropped/clipped text at
+  any UI scale), screen-clamped window, ellipsized labels
 
 - Sidebar menu (Aimbot / Visuals / Hitbox / Movement / Keybinds / Config)
   with feature search, live ESP preview, theme swatches, config slots

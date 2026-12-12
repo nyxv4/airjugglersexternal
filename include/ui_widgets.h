@@ -6,6 +6,15 @@
 #include <cstring>
 #include <cstdio>
 #include <cctype>
+#include <algorithm>
+
+// v53 widget kit. The v52 kit hardcoded row heights (24px toggles, 58px
+// value column, SameLine(132)) while the font is 15px * FontGlobalScale -
+// at scale 1.15+ the glyphs were taller than their rows and got clipped
+// mid-letter ("letters cropped out"). Every height/width here is now
+// derived from the live font metrics, labels ellipsize instead of
+// overflowing under the switch/slider, and custom-drawn text is clipped
+// to its own row so descenders are never sliced by the next row.
 
 // ── search state (menu sets g_nyxSection via NyxSection) ───────────────────
 inline char g_nyxSearch[64] = {};
@@ -24,7 +33,6 @@ static inline void NyxStripId(const char* label, char* out, size_t outSz)
         out[n++] = *s;
     }
     out[n] = '\0';
-    // labels starting with ## are id-only: use the id itself for matching
     if (n == 0)
     {
         const char* id = label[0] == '#' && label[1] == '#' ? label + 2 : label;
@@ -46,11 +54,39 @@ inline bool NyxMatches(const char* label)
     return std::strstr(hay, needle) != nullptr;
 }
 
+// Shorten `text` with an ellipsis until it fits maxW at the current font.
+// Writes into out (always NUL-terminated). Returns the drawn width.
+static inline float NyxEllipsize(const char* text, float maxW, char* out, size_t outSz)
+{
+    if (maxW < 12.f) { out[0] = '\0'; return 0.f; }
+    float w = ImGui::CalcTextSize(text).x;
+    if (w <= maxW)
+    {
+        std::snprintf(out, outSz, "%s", text);
+        return w;
+    }
+    const char* ell = "...";
+    float ew = ImGui::CalcTextSize(ell).x;
+    size_t n = std::strlen(text);
+    while (n > 0 && ImGui::CalcTextSize(text, text + n).x + ew > maxW) --n;
+    if (n + 4 >= outSz) n = outSz - 4;
+    std::memcpy(out, text, n);
+    std::strcpy(out + n, ell);
+    out[outSz - 1] = '\0';
+    return ImGui::CalcTextSize(out).x;
+}
+
+// Row height that always fits the current font plus breathing room.
+static inline float NyxRowH(float minH = 26.f)
+{
+    return std::max(minH, ImGui::GetTextLineHeight() + 9.f);
+}
+
 // ── Section header: accent tick + label + rule ─────────────────────────────
 inline void NyxSection(const char* label, const NyxPalette* p = nullptr)
 {
     std::snprintf(g_nyxSection, sizeof(g_nyxSection), "%s", label);
-    ImGui::Dummy({ 0.f, 8.f });
+    ImGui::Dummy({ 0.f, 10.f });
     ImVec2 pos = ImGui::GetCursorScreenPos();
     float ww = ImGui::GetContentRegionAvail().x;
     float th = ImGui::GetTextLineHeight();
@@ -66,11 +102,10 @@ inline void NyxSection(const char* label, const NyxPalette* p = nullptr)
     ImVec2 tsz = ImGui::CalcTextSize(label);
     float ly = pos.y + th * 0.5f + 1.f;
     dl->AddLine({ lx + tsz.x + 10.f, ly }, { pos.x + ww, ly }, lcol, 1.f);
-    ImGui::Dummy({ ww, th + 4.f });
+    ImGui::Dummy({ ww, th + 6.f });
 }
 
-// ── Toggle: label left, capsule switch right-aligned ───────────────────────
-// Returns true when the value changed.
+// ── Toggle: label left (ellipsized/clipped), capsule switch right ──────────
 inline bool NyxToggle(const char* label, bool* v, const NyxPalette& p)
 {
     if (!NyxMatches(label)) return false;
@@ -79,7 +114,8 @@ inline bool NyxToggle(const char* label, bool* v, const NyxPalette& p)
 
     ImGuiContext& g = *GImGui;
     const ImGuiID id = win->GetID(label);
-    const float rowH = 24.f;
+    const float rowH = NyxRowH(26.f);
+    const float lh = ImGui::GetTextLineHeight();
     const float sw = 34.f, sh = 19.f, r = sh * 0.5f;
     float avail = ImGui::GetContentRegionAvail().x;
 
@@ -87,11 +123,17 @@ inline bool NyxToggle(const char* label, bool* v, const NyxPalette& p)
     NyxStripId(label, disp, sizeof(disp));
 
     ImVec2 pos = ImGui::GetCursorScreenPos();
-    // label
-    float textY = pos.y + (rowH - ImGui::GetTextLineHeight()) * 0.5f;
+    float textY = pos.y + (rowH - lh) * 0.5f;
     ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    // label: ellipsize to the space left of the switch, clip to this row
+    char edisp[96];
+    float labelMaxW = std::max(20.f, avail - sw - 16.f);
+    NyxEllipsize(disp, labelMaxW, edisp, sizeof(edisp));
+    dl->PushClipRect({ pos.x, pos.y }, { pos.x + avail - sw - 8.f, pos.y + rowH }, true);
     dl->AddText({ pos.x, textY },
-                ImGui::ColorConvertFloat4ToU32(*v ? p.text : p.textDim), disp);
+                ImGui::ColorConvertFloat4ToU32(*v ? p.text : p.textDim), edisp);
+    dl->PopClipRect();
 
     // switch (right-aligned)
     ImVec2 swPos = { pos.x + avail - sw, pos.y + (rowH - sh) * 0.5f };
@@ -127,17 +169,31 @@ inline bool NyxToggle(const char* label, bool* v, const NyxPalette& p)
 }
 
 // ── Label column width ─────────────────────────────────────────────────────
-// Fixed 132px clipped longer labels once FontGlobalScale was raised. Size the
-// column to the actual label, with sane min/max so rows still line up.
+// Sized to the actual label at the current font scale (v52 used a fixed
+// 132px column in places, which clipped long labels at scale > 1).
 inline float NyxLabelW(const char* disp)
 {
     float avail = ImGui::GetContentRegionAvail().x;
-    float w = ImGui::CalcTextSize(disp).x + 16.f;
-    float minW = avail * 0.28f; if (minW < 90.f) minW = 90.f;
-    float maxW = avail * 0.48f; if (maxW < 120.f) maxW = 120.f;
+    float w = ImGui::CalcTextSize(disp).x + 14.f;
+    float minW = std::max(96.f, avail * 0.26f);
+    float maxW = std::max(150.f, avail * 0.46f);
+    // never starve the widget next to the label
     if (w < minW) w = minW;
     if (w > maxW) w = maxW;
     return w;
+}
+
+// Draw a label ellipsized to its column, vertically centred on the frame.
+static inline void NyxDrawLabel(const char* disp, float labelW)
+{
+    char edisp[96];
+    NyxEllipsize(disp, std::max(16.f, labelW - 4.f), edisp, sizeof(edisp));
+    ImVec2 pos = ImGui::GetCursorScreenPos();
+    float fh = ImGui::GetFrameHeight();
+    float lh = ImGui::GetTextLineHeight();
+    ImGui::GetWindowDrawList()->AddText(
+        { pos.x, pos.y + (fh - lh) * 0.5f + 1.f },
+        ImGui::GetColorU32(ImGuiCol_Text), edisp);
 }
 
 // ── Label-left slider with right-aligned value ─────────────────────────────
@@ -148,19 +204,21 @@ inline bool NyxSliderFloat(const char* label, float* v, float mn, float mx,
     char disp[96];
     NyxStripId(label, disp, sizeof(disp));
     float avail = ImGui::GetContentRegionAvail().x;
-    const float labelW = NyxLabelW(disp), valW = 58.f;
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(disp);
+    const float labelW = NyxLabelW(disp);
+
+    char buf[40];
+    std::snprintf(buf, sizeof(buf), fmt, *v);
+    const float valW = ImGui::CalcTextSize(buf).x + 8.f; // sized, not fixed 58px
+
+    NyxDrawLabel(disp, labelW);
     ImGui::SameLine(labelW);
-    ImGui::SetNextItemWidth(avail - labelW - valW - ImGui::GetStyle().ItemSpacing.x);
+    float sliderW = avail - labelW - valW - ImGui::GetStyle().ItemSpacing.x;
+    if (sliderW < 70.f) sliderW = 70.f;
+    ImGui::SetNextItemWidth(sliderW);
     ImGui::PushID(label);
     bool r = ImGui::SliderFloat("##sl", v, mn, mx, "");
     ImGui::PopID();
     ImGui::SameLine();
-    char buf[40];
-    std::snprintf(buf, sizeof(buf), fmt, *v);
-    ImVec2 vsz = ImGui::CalcTextSize(buf);
-    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (valW - vsz.x));
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(buf);
     return r;
@@ -174,10 +232,11 @@ inline bool NyxCombo(const char* label, int* v, const char* const* items, int co
     NyxStripId(label, disp, sizeof(disp));
     float avail = ImGui::GetContentRegionAvail().x;
     const float labelW = NyxLabelW(disp);
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(disp);
+    NyxDrawLabel(disp, labelW);
     ImGui::SameLine(labelW);
-    ImGui::SetNextItemWidth(avail - labelW - ImGui::GetStyle().ItemSpacing.x);
+    float w = avail - labelW - ImGui::GetStyle().ItemSpacing.x;
+    if (w < 90.f) w = 90.f;
+    ImGui::SetNextItemWidth(w);
     ImGui::PushID(label);
     bool r = ImGui::Combo("##cb", v, items, count);
     ImGui::PopID();
@@ -185,9 +244,6 @@ inline bool NyxCombo(const char* label, int* v, const char* const* items, int co
 }
 
 // ── Key picker ─────────────────────────────────────────────────────────────
-// Click -> capture next key edge. ESC cancels, DEL/BACK clears to NONE.
-// The click that starts capture is ignored until all buttons are released.
-// Returns true if the value changed (also sets g_nyxJustRebound).
 inline bool NyxKeyPicker(const char* id, int* vk, const char* (*vkNameFn)(int),
                          const NyxPalette* p = nullptr)
 {
@@ -255,7 +311,7 @@ inline bool NyxKeyPicker(const char* id, int* vk, const char* (*vkNameFn)(int),
     return changed;
 }
 
-// ── Key row: label left, picker right ──────────────────────────────────────
+// ── Key row: label left, picker fills the rest ─────────────────────────────
 inline bool NyxKeyRow(const char* label, const char* id, int* vk,
                       const char* (*vkNameFn)(int), const NyxPalette& p)
 {
@@ -264,12 +320,12 @@ inline bool NyxKeyRow(const char* label, const char* id, int* vk,
     NyxStripId(label, disp, sizeof(disp));
     float avail = ImGui::GetContentRegionAvail().x;
     const float labelW = NyxLabelW(disp);
-    ImGui::AlignTextToFramePadding();
-    ImGui::TextUnformatted(disp);
+    NyxDrawLabel(disp, labelW);
     ImGui::SameLine(labelW);
-    ImGui::SetNextItemWidth(avail - labelW - ImGui::GetStyle().ItemSpacing.x);
+    float w = avail - labelW - ImGui::GetStyle().ItemSpacing.x;
+    if (w < 90.f) w = 90.f;
+    ImGui::SetNextItemWidth(w);
     bool r = NyxKeyPicker(id, vk, vkNameFn, &p);
-    (void)avail;
     return r;
 }
 

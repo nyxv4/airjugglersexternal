@@ -107,16 +107,16 @@ bool config::Load(const char* path)
     g_cfg.hitfixEnabled = get("hitfix_enabled", "0") == "1";
     g_cfg.hitfixMs = toFloat(get("hitfix_ms", "100"), 100.f);
     if (g_cfg.hitfixMs < 40.f) g_cfg.hitfixMs = 40.f;
-    if (g_cfg.hitfixMs > 200.f) g_cfg.hitfixMs = 200.f;
+    if (g_cfg.hitfixMs > 250.f) g_cfg.hitfixMs = 250.f;
     g_cfg.hitfixMult = toFloat(get("hitfix_mult", "2"), 2.f);
     if (g_cfg.hitfixMult < 1.f) g_cfg.hitfixMult = 1.f;
     if (g_cfg.hitfixMult > 5.f) g_cfg.hitfixMult = 5.f;
     g_cfg.killauraEnabled = get("killaura_enabled", "0") == "1";
     g_cfg.killauraKey = toInt(get("killaura_key", "75"), 75);
     g_cfg.killauraMode = clampi(toInt(get("killaura_mode", "1"), 1), 0, 2);
-    g_cfg.killauraRange = toFloat(get("killaura_range", "22"), 22.f);
+    g_cfg.killauraRange = toFloat(get("killaura_range", "15"), 15.f);
     if (g_cfg.killauraRange < 5.f) g_cfg.killauraRange = 5.f;
-    if (g_cfg.killauraRange > 60.f) g_cfg.killauraRange = 60.f;
+    if (g_cfg.killauraRange > 30.f) g_cfg.killauraRange = 30.f;
     g_cfg.killauraFov = toFloat(get("killaura_fov", "260"), 260.f);
     if (g_cfg.killauraFov < 20.f) g_cfg.killauraFov = 20.f;
     if (g_cfg.killauraFov > 900.f) g_cfg.killauraFov = 900.f;
@@ -167,6 +167,7 @@ bool config::Load(const char* path)
     if (g_cfg.aimbotSpeed < 0.1f) g_cfg.aimbotSpeed = 0.1f;
     if (g_cfg.aimbotSpeed > 3.f) g_cfg.aimbotSpeed = 3.f;
     g_cfg.accentOverride = get("accent_override", "0") == "1";
+    g_cfg.hudEnabled = get("hud_enabled", "1") == "1";
     g_cfg.watermark = get("watermark", "1") == "1";
     g_cfg.keybindList = get("keybind_list", "1") == "1";
     g_cfg.accent[0] = toFloat(get("accent_r", "0.55"), 0.55f);
@@ -267,6 +268,7 @@ bool config::Save(const char* path)
     f << "accent_g=" << g_cfg.accent[1] << "\n";
     f << "accent_b=" << g_cfg.accent[2] << "\n";
     f << "accent_override=" << g_cfg.accentOverride << "\n";
+    f << "hud_enabled=" << g_cfg.hudEnabled << "\n";
     f << "watermark=" << g_cfg.watermark << "\n";
     f << "keybind_list=" << g_cfg.keybindList << "\n";
     return f.good();

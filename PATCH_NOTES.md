@@ -1,5 +1,17 @@
 # NYX External — Patch Notes
 
+## v53 — Clean rebuild (overlay rewritten, root-cause fixes)
+- Rebuilt `src/render/overlay.cpp` from scratch in sections (input → player cache → bedwars gate → occluders → ESP → aimbot/killaura → hitbox → hitfix → movement → HUD → menu → host). Removed the stale `NYX_FEATURES.cpp` reference, probe/test scratch files, the reach feature, and 50 old release zips.
+- HUD: new master **"Show HUD on screen"** switch (Config tab, top section) that hides everything drawn over the game — watermark, keybind list, FOV circle, debug ray. Watermark/keybind list keep their own toggles underneath.
+- Fix (cropped letters): every row height, label column, title-bar line and footer block is now sized from the live font metrics instead of fixed pixels (24px toggle rows and a fixed 132px label column clipped glyphs at UI scale > 1). Labels ellipsize instead of running under switches/sliders; the menu window is clamped to the screen.
+- Fix (hitbox expander never wrote): the part map was keyed by primitive pointer but ownership-checked as if it were a part address, so entries were erased before any write. Now keyed by part, with the primitive stored inside.
+- Fix (kit ESP / TeamID dead): the replicated-attributes component id moved from 11 to 9 on current clients — GetAttributes now auto-detects it (cached-id fast path + full scan) instead of hardcoding one id. Verified live: `TeamID`, `Level`, `DisplayELO` read correctly.
+- Fix (combat features silently gated off): the Bedwars gate trusted a raw PlaceId read. It now accepts the Bedwars GameIds (incl. ranked lobby), treats a zero read as unknown (allow), and falls back to content detection (kit attributes / DisplayELO / map objects).
+- Fix: ModelInstance/Team offset detection results are cached properly instead of rescanning every 1.5 s; primitive-offset statics refresh if offsets loaded late.
+- Killaura: external-realistic implementation — snaps crosshair to the best target in range/FOV and SendInput-clicks at the set CPS only once the crosshair is on target; never swings while a bow is drawn. Default range 15 studs (Bedwars sword reach ≈14.4).
+- Kit ESP: labels/colours from `PlayingAsKit(s)` attributes (deduped kit table), with `[UNKNOWN]` shown when no attribute source is readable.
+- Verified live against `RobloxPlayerBeta.exe` (version-70bb79661b974de9): attach/resolve/attributes/ESP collection and the menu at UI scale 1.3 all confirmed via `nyx_debug.log` + screenshot.
+
 ## v50 — Sidebar UI rebuild + offsets resilience (nothing-worked fixes)
 - UI: sidebar layout (Aimbot / Visuals / Hitbox / Movement / Keybinds / Config) replacing top tabs; menu now scrolls instead of clipping controls off-window
 - UI: feature search in the sidebar filters every control by name/section

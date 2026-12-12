@@ -73,7 +73,7 @@ struct Settings
     bool killauraEnabled = false;
     int killauraKey = 0x4B;      // K
     int killauraMode = 1;        // toggle
-    float killauraRange = 22.f;  // studs
+    float killauraRange = 15.f;  // studs (bedwars sword reach is ~14.4)
     float killauraFov = 260.f;   // px radius around crosshair
     float killauraCps = 12.f;    // clicks per second
     bool killauraTeamCheck = true;
@@ -103,6 +103,10 @@ struct Settings
     int uiLayout = 1;           // sidebar is the only layout now
     float accent[3] = { 0.55f, 0.30f, 0.95f }; // nyx purple
     bool accentOverride = false; // false = use the selected theme's own accent
+    // master switch for everything drawn on screen outside the menu
+    // (watermark, keybind list, FOV circle, debug ray). Individual
+    // toggles below still gate each piece.
+    bool hudEnabled = true;
     bool watermark = true;       // top-right HUD pill
     bool keybindList = true;     // top-left active-binds HUD
     float uiScale = 1.f;        // imgui font/global scale
@@ -117,7 +121,7 @@ struct Settings
 
 extern Settings g_cfg;
 
-inline const char* NYX_VERSION = "52";
+inline const char* NYX_VERSION = "53";
 
 namespace config
 {
