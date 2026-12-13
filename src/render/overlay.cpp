@@ -5153,6 +5153,19 @@ void Overlay::Run()
             RunExploits();
             RunPlayerActions();
             RunGameFeatures();
+
+            // capture local root velocity - crosshair dynamic effects
+            // (gap/thickness/color) scale off this each frame
+            if (g_localHrpAddr)
+            {
+                uintptr_t prim = LocalHrpPrimitive();
+                if (prim)
+                {
+                    g_moveVel = g_mem.Read<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"));
+                    g_moveAngVel = g_mem.Read<Vec3>(prim + OFF("Primitive", "AssemblyAngularVelocity"));
+                }
+            }
+            else { g_moveVel = {}; g_moveAngVel = {}; }
         }
 
         // theme / scale hot-reload
