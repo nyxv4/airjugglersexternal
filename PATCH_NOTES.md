@@ -1,5 +1,13 @@
 # NYX External — Patch Notes
 
+## v56 — Valex feature pack (9 → 10 tabs, ~120 documented settings)
+- New tabs: **Exploits** (kill-all TP loop, unfair, mass TP, CTRL+click TP, high-TP loop, noclip, infinite jump, float, anti-fling, cframe speed, auto strafe, hip height, anti-aim), **Crosshair** (type/size/gap/rotation/outline/shadow/gradient/pulsate/spin/rainbow), **Players** (per-player TP / spectate / orbit / hump / head-top + whitelist/blacklist marks), **Game** (coords HUD, custom FOV, VSync, watermark color, place-id detection + per-place auto-load + favorites, anti-cheat heuristic scan, instance explorer with teleport, kill Roblox).
+- Aimbot: sticky aim, aim-part select (head/upper torso/root/closest), min-distance + invisible + forcefield filters, shake amplitude, sine/arc paths, curve easing, stabilization + speed-stab + DPI-restrictor caps, drop compensation, camera-method fallback warning.
+- Killaura: invisible/forcefield/whitelist filters + aim-part select.
+- Visuals: 3D box method, custom box/team/enemy colors, team tag (above name / below box), tool ESP, head/chest 3D shapes, beacons, velocity lines, trails, look lines, direction arrows, ping waves, offscreen arrows, radar, local-player circle + highlight, dick ESP.
+- Spin axis select (X/Y/Z), exploit keybinds (noclip/inf-jump/float/high-TP/mass-TP), named-config auto-load at boot, per-place config auto-load, notifications feed.
+- Camera aim method notes: `Camera.Rotation`/`Position` and `Humanoid.HipHeight` offsets are unavailable in current dumps — camera-write aiming falls back to mouse deltas (warned once), hip-height stays guarded.
+
 ## v53 — Clean rebuild (overlay rewritten, root-cause fixes)
 - Rebuilt `src/render/overlay.cpp` from scratch in sections (input → player cache → bedwars gate → occluders → ESP → aimbot/killaura → hitbox → hitfix → movement → HUD → menu → host). Removed the stale `NYX_FEATURES.cpp` reference, probe/test scratch files, the reach feature, and 50 old release zips.
 - HUD: new master **"Show HUD on screen"** switch (Config tab, top section) that hides everything drawn over the game — watermark, keybind list, FOV circle, debug ray. Watermark/keybind list keep their own toggles underneath.

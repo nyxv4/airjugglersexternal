@@ -1,6 +1,8 @@
 #pragma once
 #include <Windows.h>
 #include <string>
+#include <vector>
+#include <cstdint>
 
 struct Settings
 {
@@ -127,13 +129,113 @@ struct Settings
     bool jumpPowerOn = false; float jumpPower = 50.f;  // 0-300
     bool flyOn = false; int flyKey = 0x56; float flySpeed = 40.f;   // V, experimental
     bool spinOn = false; int spinKey = 0x42; float spinSpeed = 720.f; // B deg/s, experimental
+    int spinAxis = 1;             // 0=X 1=Y 2=Z
     bool antiAfk = false;
     float aimbotSpeed = 1.f;    // mouse movement multiplier 0.1-3.0
+
+    // ---------------- valex parity additions ----------------
+    // aimbot extras
+    bool aimbotSticky = false;   // sticky aim: keep same target while held
+    int  aimbotPart = 0;         // 0=head 1=upper torso 2=root 3=closest limb
+    bool aimbotMinDistOn = false; float aimbotMinDist = 0.f; // studs
+    bool aimbotInvisCheck = false; // skip invisible players
+    bool aimbotFfCheck = true;     // skip forcefield-protected players
+    float aimbotShakeAmt = 1.f;    // amplitude multiplier on shake X/Y
+    bool aimbotStab = false;  float aimbotStabStr = 0.5f;    // step-size cap
+    bool aimbotSpeedStab = false; float aimbotStabSpeed = 1.f; // dist-scaled cap
+    bool aimbotDropComp = false; float aimbotDropAmt = 2.f;  // px lift per 10 studs
+    int  aimbotMethod = 0;         // 0=mouse move 1=camera write (needs cam rot offset)
+    int  aimbotCurve = 0;          // 0=linear 1=bezier ease-out 2=ease-in
+    int  aimbotPath = 0;           // 0=straight 1=arc 2=sine wave
+    float aimbotPathInt = 0.5f;    // path strength 0-1
+    bool aimbotDpiRestrict = false; float aimbotDpiValue = 800.f;
+    bool antiAimOn = false;        // jitter own rotation so enemies whiff
+
+    // kill all / unfair / mass tp (position writes on our + their HRPs)
+    bool killAllOn = false; int killAllKey = 0; int killAllPos = 0; // 0 behind 1 above 2 below
+    float killAllDist = 3.f; float killAllCycle = 0.5f; float killAllDur = 1.0f;
+    bool killAllLook = true; bool killAllRand = false;
+    bool killAllSkipTeam = true; bool killAllSkipWl = true;
+    bool unfairOn = false;         // loop-teleport behind the current aimbot target
+    bool massTpOn = false; int massTpKey = 0; int massTpMode = 0;
+    float massTpDist = 6.f; float massTpHeight = 0.f; float massTpCooldown = 0.8f;
+    bool massTpSkipTeam = true; bool massTpSkipWl = true;
+
+    // physics exploits
+    bool noclipOn = false; int noclipKey = 0; int noclipMode = 0; float noclipSpeed = 1.f;
+    bool infJumpOn = false; int infJumpKey = VK_SPACE; int infJumpMode = 0; float infJumpHeight = 50.f;
+    bool clickTpOn = false; float clickTpDist = 500.f;
+    bool antiFlingOn = false; int antiFlingMode = 0; float antiFlingVel = 90.f;
+    bool antiFlingStab = true; bool antiFlingResetVel = true; bool antiFlingResetTp = false;
+    bool hipHeightOn = false; float hipHeight = 2.f;
+    bool highTpOn = false; int highTpKey = 0; int highTpMode = 0;
+    float highTpHeight = 60.f; float highTpIntensity = 1.f;
+    bool highTpSmooth = true; bool highTpReset = true;
+    bool cframeSpeedOn = false; float cframeSpeed = 1.5f;
+    bool autoStrafeOn = false; float autoStrafeSpeed = 30.f;
+    bool floatOn = false; int floatKey = 0; int floatPattern = 0;
+    float floatSpeed = 3.f; float floatIntensity = 1.f; float floatMaxSpeed = 50.f;
+    int floatKeyMode = 0;
+
+    // visuals extras
+    int  espBoxMethod = 0;            // 0=2D box 1=3D box
+    float espBoxColor[3] = { 1.f, 0.31f, 0.31f };
+    bool espBeacons = false;          // vertical beam markers
+    bool espVelocity = false;         // movement direction line
+    bool espLocalCircle = false;      // circle around own player
+    bool espTrails = false;           // position trail
+    bool espChest3d = false; int espChestShape = 0;  // 0=box 1=sphere
+    bool espHead3d = false; int espHeadShape = 0;
+    bool espRadar = false;
+    bool espLookLine = false; float espLookColor[3] = { 1.f, 1.f, 1.f };
+    bool espDirArrow = false;
+    bool espOffscreen = false;
+    bool espPingWave = false;
+    bool espTeamEsp = false; int espTeamPos = 0;      // 0=above name 1=below box
+    float espTeamCol[3] = { 0.31f, 0.78f, 0.47f };
+    float espEnemyCol[3] = { 1.f, 0.31f, 0.31f };
+    bool espTool = false;             // held-tool label
+    bool espHighlightLocal = false;   // outline around own character
+    bool espDick = false;             // joke shape from the valex feature list
+
+    // crosshair overlay
+    bool xhOn = false; int xhType = 0;          // 0=cross 1=dot 2=circle 3=cross+dot
+    float xhSize = 12.f; float xhThick = 2.f; float xhGap = 5.f; float xhRot = 0.f;
+    float xhAlpha = 1.f; float xhOutThick = 1.f; float xhShadow = 1.5f; float xhShadowA = 0.55f;
+    bool xhDot = true;
+    float xhColor[3] = { 1.f, 1.f, 1.f }; float xhOutColor[3] = { 0.f, 0.f, 0.f };
+    float xhShadowColor[3] = { 0.f, 0.f, 0.f };
+    bool xhUseGrad = false; float xhGradA[3] = { 1.f, 0.f, 0.f }; float xhGradB[3] = { 0.f, 0.f, 1.f };
+    bool xhDynGap = false; bool xhDynThick = false; bool xhDynColor = false;
+    bool xhPulse = false; float xhPulseSpeed = 1.f;
+    bool xhSpin = false; float xhSpinSpeed = 45.f;   // deg/s
+    bool xhRainbow = false; float xhRainbowSpeed = 1.f;
+
+    // game-based
+    bool gameDetect = true;           // auto place-id detection
+    bool gameAutoLoad = false;        // load config\<placeid>.cfg on join
+    bool gameNotify = true;           // toast on game change
+    bool coordsHud = false;           // world coords readout (bottom-left)
+    std::vector<uint64_t> gameFavs;   // favorite place ids
+
+    // settings tab extras
+    bool customFov = false; float fovValue = 70.f;
+    bool vsync = false;               // swapchain present interval
+    float watermarkColor[3] = { 0.55f, 0.30f, 0.95f };
+    bool watermarkUseCustom = false;
+
+    // explorer (instance teleport)
+    float tpHeight = 3.f;
+    bool tpFace = true;
+
+    // player list (whitelist=skip in combat, blacklist=priority mark)
+    float orbitSpeed = 4.f;
+    std::string autoload;             // config name to auto-load at boot
 };
 
 extern Settings g_cfg;
 
-inline const char* NYX_VERSION = "55";
+inline const char* NYX_VERSION = "56";
 
 namespace config
 {

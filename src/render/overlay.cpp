@@ -40,6 +40,8 @@
 #include <chrono>
 #include <filesystem>
 #include <mutex>
+#include <map>
+#include <deque>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -87,6 +89,7 @@ void NyxAttrDebug(const char* fmt, ...)
 // ------------------------------------------------------------- frame dt ---
 static float g_frameDt = 0.016f;
 static double g_shakeTimer = 0.0;
+static Vec3 g_moveVel{}, g_moveAngVel{}; // local root velocity (crosshair dynamic flags)
 
 static uint32_t g_rngState = 0x9E3779B9u;
 static float Rand01()
@@ -317,6 +320,15 @@ struct PlayerBox
     bool skelOk = false;
     std::vector<uintptr_t> hitPrims; // prims of the game's Hitbox* parts (fallback Head/HRP)
     std::vector<uintptr_t> espPrims; // all body-part prims (hitbox ESP bounds)
+    // valex parity fields
+    uintptr_t playerAddr = 0;     // Player instance (0 for npcs)
+    uintptr_t hrpAddr = 0;        // root part instance
+    uintptr_t humanoid = 0;
+    Vec3 upperWorld;              // upper torso world pos (aim-part select)
+    Vec3 lookDir;                 // unit forward from hrp rotation (look lines)
+    bool invisible = false;       // head transparency > .9 - esp extras skip, aimbot filters
+    bool forcefield = false;      // ForceField child on the character
+    std::string tool;             // held Tool name (tool esp)
 };
 
 static std::vector<PlayerBox> g_players;
@@ -350,6 +362,10 @@ struct CachedPlayer
     uintptr_t skel[SK_COUNT] = {};
     uintptr_t attrChar = 0;
     DWORD attrScanAt = 0;
+    // valex parity: forcefield detection + held-tool name, refreshed
+    // with the character scan
+    bool forcefield = false;
+    std::string tool;
 };
 static std::unordered_map<uintptr_t, CachedPlayer> g_cache;
 
@@ -370,6 +386,8 @@ static void RefreshPlayer(CachedPlayer& cp, const Instance& p)
     cp.kit.clear();
     cp.kitAttr = false;
     cp.name = p.GetName();
+    cp.forcefield = false;
+    cp.tool.clear();
     cp.refreshAt = GetTickCount() + 500;
 
     Instance ch(cp.character);
@@ -409,6 +427,8 @@ static void RefreshPlayer(CachedPlayer& cp, const Instance& p)
         else if (cn == "Torso" && !cp.hrp) cp.hrp = c.addr;
         for (auto& s : skMap) if (cn == s.n) { cp.skel[s.i] = c.addr; break; }
         if (!cp.humanoid && cls == "Humanoid") cp.humanoid = c.addr;
+        if (cls == "ForceField") cp.forcefield = true;
+        if (cls == "Tool") cp.tool = c.GetName();
         if (IsPartClass(cls))
         {
             uintptr_t prim = g_mem.ReadPtr(c.addr + OFF("BasePart", "Primitive"));
@@ -753,12 +773,14 @@ static void CollectPlayers()
     auto pushBox = [&](const std::string& name, uintptr_t head, uintptr_t hrp, uintptr_t hum,
                        bool teammate, bool isNpc, const std::string& kit, ImU32 kitCol, bool kitAttr,
                        const std::vector<uintptr_t>& hitPrims, const std::vector<uintptr_t>& espPrims,
-                       const uintptr_t* skel) {
+                       const uintptr_t* skel, uintptr_t playerAddr, uintptr_t upperAddr,
+                       bool forcefield, const std::string& tool) {
         if (!head || !hrp) return;
         // skip only when BOTH anchors are invisible (dead/respawn ghosts) -
         // v52 skipped on head transparency alone, which hid live players
         // whose head part was temporarily transparent.
-        if (Instance::PartTransparency(head) > 0.9f && Instance::PartTransparency(hrp) > 0.9f) return;
+        float headTr = Instance::PartTransparency(head);
+        if (headTr > 0.9f && Instance::PartTransparency(hrp) > 0.9f) return;
 
         Vec3 hp = Instance::PartPosition(head); hp.y += 0.4f;
         Vec3 fp = Instance::PartPosition(hrp); fp.y -= 3.f;
@@ -788,6 +810,30 @@ static void CollectPlayers()
         pb.kit = kit; pb.kitCol = kitCol; pb.kitAttr = kitAttr;
         pb.hitPrims = hitPrims;
         pb.espPrims = espPrims;
+        // valex parity fields
+        pb.playerAddr = playerAddr;
+        pb.hrpAddr = hrp;
+        pb.humanoid = hum;
+        pb.invisible = headTr > 0.9f;
+        pb.forcefield = forcefield;
+        pb.tool = tool;
+        if (upperAddr && upperAddr != hrp &&
+            (g_cfg.aimbotPart == 1 || g_cfg.aimbotPart == 3 || g_cfg.espChest3d))
+            pb.upperWorld = Instance::PartPosition(upperAddr);
+        else pb.upperWorld = root;
+        // look dir only needed by look-lines/dir-arrows/teleports - read
+        // the hrp rotation only while one of those is enabled
+        if (g_cfg.espLookLine || g_cfg.espDirArrow || g_cfg.killAllOn ||
+            g_cfg.unfairOn || g_cfg.espVelocity || g_cfg.espDick)
+        {
+            uintptr_t rprim = g_mem.ReadPtr(hrp + OFF("BasePart", "Primitive"));
+            if (rprim)
+            {
+                float rot[9]{};
+                g_mem.Read(rprim + OFF("Primitive", "Rotation"), rot, 36);
+                pb.lookDir = { -rot[2], -rot[5], -rot[8] };
+            }
+        }
         if (hum)
         {
             pb.health = g_mem.Read<float>(hum + OFF("Humanoid", "Health"));
@@ -839,13 +885,15 @@ static void CollectPlayers()
         if (teammate && g_cfg.espTeamCheck && !g_cfg.espShowTeammates) continue;
 
         pushBox(cp.name, cp.head, cp.hrp, cp.humanoid, teammate, false,
-                cp.kit, cp.kitCol, cp.kitAttr, cp.hitPrims, cp.espPrims, cp.skel);
+                cp.kit, cp.kitCol, cp.kitAttr, cp.hitPrims, cp.espPrims, cp.skel,
+                p.addr, cp.skel[SK_UPPERT] ? cp.skel[SK_UPPERT] : cp.hrp,
+                cp.forcefield, cp.tool);
     }
 
     if (now >= g_npcScanAt) { g_npcScanAt = now + 3000; ScanNpcs(); }
     for (auto& n : g_npcs)
         pushBox(n.name, n.head, n.hrp, n.humanoid, false, true, "", 0, false,
-                n.hitPrims, n.espPrims, nullptr);
+                n.hitPrims, n.espPrims, nullptr, 0, n.hrp, false, "");
 
     for (auto it = g_cache.begin(); it != g_cache.end();)
         it = alive.count(it->first) ? std::next(it) : g_cache.erase(it);
@@ -1029,6 +1077,16 @@ static void DrawEsp(ImDrawList* dl)
         Vec3 lp = CachedLocalPos();
         visEye = { lp.x, lp.y + 1.5f, lp.z };
     }
+    ImU32 boxCol = ImGui::ColorConvertFloat4ToU32(
+        { g_cfg.espBoxColor[0], g_cfg.espBoxColor[1], g_cfg.espBoxColor[2], 1.f });
+    ImU32 teamTextCol = ImGui::ColorConvertFloat4ToU32(
+        { g_cfg.espTeamCol[0], g_cfg.espTeamCol[1], g_cfg.espTeamCol[2], 1.f });
+    ImU32 enemyTextCol = ImGui::ColorConvertFloat4ToU32(
+        { g_cfg.espEnemyCol[0], g_cfg.espEnemyCol[1], g_cfg.espEnemyCol[2], 1.f });
+
+    // 3d box needs the shared projection context once per frame
+    sdk::Projector pj;
+    bool haveProj = g_cfg.espBoxMethod == 1 && pj.Init();
 
     for (auto& p : g_players)
     {
@@ -1042,13 +1100,50 @@ static void DrawEsp(ImDrawList* dl)
         if (visOn && blocked) continue;
 
         ImU32 c = p.teammate ? IM_COL32(80, 200, 120, 255) : IM_COL32(255, 80, 80, 255);
+        ImU32 cLabel = p.teammate ? teamTextCol : enemyTextCol;
         float cx = (p.x1 + p.x2) / 2.f;
 
         if (g_cfg.espChams)
             dl->AddRectFilled({ p.x1, p.y1 }, { p.x2, p.y2 },
                               p.teammate ? IM_COL32(60, 200, 100, 35) : IM_COL32(255, 70, 70, 35));
         if (g_cfg.espBox)
-            dl->AddRect({ p.x1, p.y1 }, { p.x2, p.y2 }, c, 0.f, 0, 1.5f);
+        {
+            if (g_cfg.espBoxMethod == 1 && haveProj)
+            {
+                // 3d box: 4x6x4 stud cuboid around the root part
+                Vec3 mn{ p.rootWorld.x - 2.2f, p.rootWorld.y - 2.6f, p.rootWorld.z - 2.2f };
+                Vec3 mx{ p.rootWorld.x + 2.2f, p.rootWorld.y + 3.4f, p.rootWorld.z + 2.2f };
+                Vec2 sp[8]; int nok = 0;
+                for (int i = 0; i < 8; i++)
+                {
+                    Vec3 w{ (i & 1) ? mx.x : mn.x, (i & 2) ? mx.y : mn.y, (i & 4) ? mx.z : mn.z };
+                    if (pj.Project(w, sp[i])) nok++;
+                }
+                if (nok >= 6)
+                {
+                    static const int edges[][2] = {
+                        {0,1},{1,3},{3,2},{2,0},{4,5},{5,7},{7,6},{6,4},
+                        {0,4},{1,5},{2,6},{3,7} };
+                    for (auto& e : edges)
+                        dl->AddLine({ sp[e[0]].x, sp[e[0]].y }, { sp[e[1]].x, sp[e[1]].y },
+                            p.teammate ? teamTextCol : boxCol, 1.5f);
+                }
+                else dl->AddRect({ p.x1, p.y1 }, { p.x2, p.y2 }, p.teammate ? teamTextCol : boxCol, 0.f, 0, 1.5f);
+            }
+            else
+                dl->AddRect({ p.x1, p.y1 }, { p.x2, p.y2 }, p.teammate ? teamTextCol : boxCol, 0.f, 0, 1.5f);
+        }
+
+        // team/enemy tag - above the name or under the box per espTeamPos
+        if (g_cfg.espTeamEsp && !p.isNpc)
+        {
+            const char* tag = p.teammate ? "TEAM" : "ENEMY";
+            ImVec2 ts = ImGui::CalcTextSize(tag);
+            float ty = g_cfg.espTeamPos == 0
+                ? p.y1 - ImGui::GetTextLineHeight() * 2.f - 4.f
+                : p.y2 + 14.f;
+            dl->AddText({ cx - ts.x / 2.f, ty }, p.teammate ? teamTextCol : enemyTextCol, tag);
+        }
 
         // name + kit on one centred line above the box
         if ((g_cfg.espName && !p.name.empty()) || (g_cfg.espKit && !p.isNpc))
@@ -1073,14 +1168,25 @@ static void DrawEsp(ImDrawList* dl)
             float kitW = hasKit ? ImGui::CalcTextSize(kbuf).x : 0.f;
             float tx = cx - (nameW + kitW) / 2.f;
             float ty = p.y1 - ImGui::GetTextLineHeight() - 2.f;
-            if (hasName) { dl->AddText({ tx, ty }, c, p.name.c_str()); tx += nameW; }
+            if (hasName) { dl->AddText({ tx, ty }, cLabel, p.name.c_str()); tx += nameW; }
             if (hasKit) dl->AddText({ tx, ty }, kitDrawCol, kbuf);
         }
+        float belowY = p.y2 + 2.f;
         if (g_cfg.espDistance)
         {
             char buf[32]; snprintf(buf, sizeof(buf), "%.0fm", p.dist);
             ImVec2 ts = ImGui::CalcTextSize(buf);
-            dl->AddText({ cx - ts.x / 2, p.y2 + 2 }, IM_COL32(200, 200, 200, 255), buf);
+            dl->AddText({ cx - ts.x / 2, belowY }, IM_COL32(200, 200, 200, 255), buf);
+            belowY += ImGui::GetTextLineHeight() + 1.f;
+        }
+        // tool esp: held tool name under the distance line
+        if (g_cfg.espTool && !p.tool.empty())
+        {
+            std::string tn = p.tool;
+            if (tn.size() > 24) tn.resize(24);
+            ImVec2 ts = ImGui::CalcTextSize(tn.c_str());
+            dl->AddText({ cx - ts.x / 2, belowY }, IM_COL32(240, 210, 90, 255), tn.c_str());
+            belowY += ImGui::GetTextLineHeight() + 1.f;
         }
         if (g_cfg.espHealth && p.maxHealth > 0)
         {
@@ -1397,6 +1503,441 @@ static void DrawObjEsp(ImDrawList* dl)
     DrawObjEntries(dl, g_itemDrops);
 }
 
+// ==================================================================
+// valex parity: extra visuals + shared combat helpers
+// ==================================================================
+
+// notifications - small fading toasts top-center (game detection etc.)
+static std::vector<std::pair<std::string, double>> g_notifs;
+static void Notify(const std::string& s)
+{
+    if (!g_cfg.gameNotify) return;
+    g_notifs.push_back({ s, ImGui::GetTime() + 3.5 });
+    if (g_notifs.size() > 6) g_notifs.erase(g_notifs.begin());
+    Log("[nyx] notif: %s", s.c_str());
+}
+
+// player-list marks - whitelist is skipped by every combat feature,
+// blacklist gets target priority + a red name in the player list
+static std::unordered_set<uintptr_t> g_whitelist, g_blacklist;
+static bool IsWhitelisted(uintptr_t pa) { return pa && g_whitelist.count(pa); }
+
+// shared combat-target filter (aimbot/killaura/killall/masstp)
+static bool TargetFiltered(const PlayerBox& p, bool skipTeam, bool skipWl)
+{
+    if (skipTeam && p.teammate) return true;
+    if (skipWl && IsWhitelisted(p.playerAddr)) return true;
+    if (g_cfg.aimbotHealthCheck && p.health <= 0.f) return true;
+    if (p.invisible && g_cfg.aimbotInvisCheck) return true;
+    if (p.forcefield && g_cfg.aimbotFfCheck) return true;
+    return false;
+}
+
+// player lookup by Players-service address (player list actions)
+static const PlayerBox* FindPb(uintptr_t playerAddr)
+{
+    for (auto& p : g_players) if (p.playerAddr == playerAddr) return &p;
+    return nullptr;
+}
+
+// camera basis vectors out of the projector snapshot - needed by
+// offscreen arrows, radar orientation and ctrl+click teleport.
+// roblox camera CFrame: columns are right/up/-forward
+static void CamBasis(const sdk::Projector& pj, Vec3& fwd, Vec3& right, Vec3& up)
+{
+    right = { pj.rot[0], pj.rot[3], pj.rot[6] };
+    up    = { pj.rot[1], pj.rot[4], pj.rot[7] };
+    fwd   = { -pj.rot[2], -pj.rot[5], -pj.rot[8] };
+}
+
+// project a 3d wire box (or sphere approximation) at a world point
+static void Draw3dShape(ImDrawList* dl, const sdk::Projector& pj, const Vec3& c, float r,
+                        ImU32 col, int shape)
+{
+    if (shape == 1)
+    {
+        // sphere: 3 axis circles (12 pts each on xz, xy, yz planes)
+        Vec2 prev[3]; bool started[3] = {};
+        for (int ax = 0; ax < 3; ax++)
+        {
+            for (int i = 0; i <= 12; i++)
+            {
+                float a = i * 6.2832f / 12.f;
+                Vec3 w = c;
+                if (ax == 0) { w.x += cosf(a) * r; w.z += sinf(a) * r; }
+                else if (ax == 1) { w.x += cosf(a) * r; w.y += sinf(a) * r; }
+                else { w.y += cosf(a) * r; w.z += sinf(a) * r; }
+                Vec2 s;
+                if (pj.Project(w, s))
+                {
+                    if (started[ax]) dl->AddLine({ prev[ax].x, prev[ax].y }, { s.x, s.y }, col, 1.f);
+                    prev[ax] = s; started[ax] = true;
+                }
+                else started[ax] = false;
+            }
+        }
+        return;
+    }
+    Vec2 sp[8]; int nok = 0;
+    for (int i = 0; i < 8; i++)
+    {
+        Vec3 w{ c.x + ((i & 1) ? r : -r), c.y + ((i & 2) ? r : -r), c.z + ((i & 4) ? r : -r) };
+        if (pj.Project(w, sp[i])) nok++;
+    }
+    if (nok < 4) return;
+    static const int edges[][2] = {
+        {0,1},{1,3},{3,2},{2,0},{4,5},{5,7},{7,6},{6,4},{0,4},{1,5},{2,6},{3,7} };
+    for (auto& e : edges)
+        dl->AddLine({ sp[e[0]].x, sp[e[0]].y }, { sp[e[1]].x, sp[e[1]].y }, col, 1.f);
+}
+
+// per-player screen-space trail history
+static std::unordered_map<uintptr_t, std::deque<ImVec2>> g_trailMap;
+
+static void DrawValexEsp(ImDrawList* dl)
+{
+    bool any = g_cfg.espBeacons || g_cfg.espVelocity || g_cfg.espLookLine ||
+               g_cfg.espDirArrow || g_cfg.espOffscreen || g_cfg.espPingWave ||
+               g_cfg.espChest3d || g_cfg.espHead3d || g_cfg.espTrails || g_cfg.espDick;
+    if (!any || g_players.empty()) return;
+    sdk::Projector pj;
+    bool haveProj = pj.Init();
+    ImU32 lookCol = ImGui::ColorConvertFloat4ToU32(
+        { g_cfg.espLookColor[0], g_cfg.espLookColor[1], g_cfg.espLookColor[2], 1.f });
+    float t = (float)ImGui::GetTime();
+
+    std::unordered_set<uintptr_t> seen;
+    for (auto& p : g_players)
+    {
+        if (p.invisible) continue;
+        seen.insert(p.playerAddr ? p.playerAddr : p.headAddr);
+        float cx = (p.x1 + p.x2) / 2.f;
+        ImU32 c = p.teammate ? IM_COL32(80, 200, 120, 255) : IM_COL32(255, 80, 80, 255);
+
+        // trail: remember the last ~24 screen positions of this player
+        if (g_cfg.espTrails)
+        {
+            auto key = p.playerAddr ? p.playerAddr : p.headAddr;
+            auto& tr = g_trailMap[key];
+            ImVec2 cur{ cx, p.y2 };
+            if (tr.empty() || fabsf(tr.back().x - cur.x) + fabsf(tr.back().y - cur.y) > 4.f)
+            {
+                tr.push_back(cur);
+                if (tr.size() > 24) tr.pop_front();
+            }
+            if (tr.size() > 2)
+            {
+                for (size_t i = 1; i < tr.size(); i++)
+                {
+                    int a = (int)(30 + 190.f * i / tr.size());
+                    dl->AddLine(tr[i - 1], tr[i], IM_COL32(255, 120, 120, a), 1.5f);
+                }
+            }
+        }
+
+        // beacons: tall beam at the player's screen x
+        if (g_cfg.espBeacons)
+            dl->AddLine({ cx, 0.f }, { cx, p.y1 }, (c & 0x00FFFFFF) | ((ImU32)90 << 24), 2.f);
+
+        // ping waves: two expanding rings cycling at the box bottom
+        if (g_cfg.espPingWave)
+        {
+            for (int k = 0; k < 2; k++)
+            {
+                float ph = fmodf(t * 0.8f + k * 0.5f, 1.f);
+                float r = 6.f + ph * 46.f;
+                int a = (int)(200.f * (1.f - ph));
+                dl->AddCircle({ cx, p.y2 }, r, IM_COL32(255, 130, 130, a), 24, 1.5f);
+            }
+        }
+
+        // velocity: line showing actual movement direction
+        if (g_cfg.espVelocity && haveProj)
+        {
+            float vm = sqrtf(p.headVel.x * p.headVel.x + p.headVel.z * p.headVel.z);
+            if (vm > 1.5f)
+            {
+                Vec3 tip{ p.rootWorld.x + p.headVel.x * 0.35f,
+                          p.rootWorld.y + p.headVel.y * 0.35f,
+                          p.rootWorld.z + p.headVel.z * 0.35f };
+                Vec2 a, b;
+                if (pj.Project(p.rootWorld, a) && pj.Project(tip, b))
+                {
+                    dl->AddLine({ a.x, a.y }, { b.x, b.y }, IM_COL32(120, 200, 255, 220), 1.5f);
+                    dl->AddCircleFilled({ b.x, b.y }, 2.5f, IM_COL32(120, 200, 255, 220));
+                }
+            }
+        }
+
+        // look line + direction arrow: where the player's root faces
+        if ((g_cfg.espLookLine || g_cfg.espDirArrow) && haveProj &&
+            (p.lookDir.x != 0.f || p.lookDir.z != 0.f))
+        {
+            Vec3 tip{ p.headWorld.x + p.lookDir.x * 8.f,
+                      p.headWorld.y + p.lookDir.y * 8.f,
+                      p.headWorld.z + p.lookDir.z * 8.f };
+            Vec2 a, b;
+            if (pj.Project(p.headWorld, a) && pj.Project(tip, b))
+            {
+                if (g_cfg.espLookLine)
+                    dl->AddLine({ a.x, a.y }, { b.x, b.y }, lookCol, 1.f);
+                if (g_cfg.espDirArrow)
+                {
+                    float dx = b.x - a.x, dy = b.y - a.y;
+                    float dl2 = sqrtf(dx * dx + dy * dy);
+                    if (dl2 > 4.f)
+                    {
+                        dx /= dl2; dy /= dl2;
+                        ImVec2 tipP{ b.x, b.y };
+                        ImVec2 l{ b.x - dx * 9.f - dy * 4.5f, b.y - dy * 9.f + dx * 4.5f };
+                        ImVec2 r{ b.x - dx * 9.f + dy * 4.5f, b.y - dy * 9.f - dx * 4.5f };
+                        dl->AddTriangleFilled(tipP, l, r, lookCol);
+                    }
+                }
+            }
+        }
+
+        // chest / head 3d shapes
+        if (g_cfg.espChest3d && haveProj)
+            Draw3dShape(dl, pj, p.upperWorld, 1.4f,
+                IM_COL32(255, 160, 60, 200), g_cfg.espChestShape);
+        if (g_cfg.espHead3d && haveProj)
+            Draw3dShape(dl, pj, p.headWorld, 0.9f,
+                IM_COL32(255, 230, 90, 200), g_cfg.espHeadShape);
+
+        // joke esp from the valex list - minimal shape at groin height
+        if (g_cfg.espDick && haveProj)
+        {
+            Vec3 g{ p.rootWorld.x, p.rootWorld.y - 1.4f, p.rootWorld.z };
+            Vec3 tip{ g.x + p.lookDir.x * 1.1f, g.y - 0.15f, g.z + p.lookDir.z * 1.1f };
+            Vec2 a, b;
+            if (pj.Project(g, a) && pj.Project(tip, b))
+            {
+                dl->AddLine({ a.x, a.y }, { b.x, b.y }, IM_COL32(255, 140, 200, 220), 3.f);
+                dl->AddCircleFilled({ b.x, b.y }, 3.5f, IM_COL32(255, 140, 200, 220));
+            }
+        }
+    }
+
+    // drop trails for players that left
+    for (auto it = g_trailMap.begin(); it != g_trailMap.end();)
+        it = seen.count(it->first) ? std::next(it) : g_trailMap.erase(it);
+
+    // offscreen arrows: direction to players that didn't project on-screen
+    if (g_cfg.espOffscreen && haveProj)
+    {
+        Vec3 fwd, right, up;
+        CamBasis(pj, fwd, right, up);
+        for (auto& p : g_players)
+        {
+            if (p.invisible) continue;
+            Vec2 s;
+            bool on = pj.Project(p.rootWorld, s);
+            bool inside = on && s.x > 20 && s.y > 20 && s.x < g_width - 20 && s.y < g_height - 20;
+            if (inside) continue;
+            // view-space direction: behind-camera points mirror to edge dir
+            Vec3 d{ p.rootWorld.x - pj.camPos.x, p.rootWorld.y - pj.camPos.y, p.rootWorld.z - pj.camPos.z };
+            float vx = d.x * right.x + d.y * right.y + d.z * right.z;
+            float vy = d.x * up.x + d.y * up.y + d.z * up.z;
+            float vz = d.x * fwd.x + d.y * fwd.y + d.z * fwd.z;
+            if (vz < 0.f) { vx = -vx; vy = -vy; }
+            float ang = atan2f(vy, vx);
+            float rad = 180.f;
+            float ax = g_localX + cosf(ang) * rad;
+            float ay = g_localY - sinf(ang) * rad;
+            // triangle pointing outward
+            ImVec2 tip{ ax + cosf(ang) * 12.f, ay - sinf(ang) * 12.f };
+            ImVec2 l{ ax - cosf(ang - 0.5f) * 10.f, ay + sinf(ang - 0.5f) * 10.f };
+            ImVec2 r{ ax - cosf(ang + 0.5f) * 10.f, ay + sinf(ang + 0.5f) * 10.f };
+            ImU32 c = p.teammate ? IM_COL32(80, 200, 120, 230) : IM_COL32(255, 80, 80, 230);
+            dl->AddTriangleFilled(tip, l, r, c);
+        }
+    }
+}
+
+// local-player circle + highlight: drawn around our own character
+static void DrawLocalEsp(ImDrawList* dl)
+{
+    if (!g_cfg.espLocalCircle && !g_cfg.espHighlightLocal) return;
+    if (!g_localHrpAddr) return;
+    sdk::Projector pj;
+    if (!pj.Init()) return;
+    Vec3 root = Instance::PartPosition(g_localHrpAddr);
+    Vec2 s;
+    if (!pj.Project(root, s)) return;
+    if (g_cfg.espLocalCircle)
+        dl->AddCircle({ s.x, s.y }, 36.f, IM_COL32(140, 120, 255, 200), 40, 1.5f);
+    if (g_cfg.espHighlightLocal)
+    {
+        float hw = 28.f, hh = 52.f;
+        dl->AddRect({ s.x - hw, s.y - hh }, { s.x + hw, s.y + hh * 0.3f },
+            IM_COL32(140, 120, 255, 220), 3.f, 0, 1.5f);
+    }
+}
+
+// radar: bottom-right minimap of nearby players, rotated by camera yaw
+static void DrawRadar(ImDrawList* dl)
+{
+    if (!g_cfg.espRadar) return;
+    sdk::Projector pj;
+    if (!pj.Init()) return;
+    Vec3 fwd, right, up;
+    CamBasis(pj, fwd, right, up);
+    float yaw = atan2f(fwd.x, fwd.z); // 0 = +Z north
+    Vec3 lp = CachedLocalPos();
+
+    const float rad = 86.f;
+    const ImVec2 c{ (float)g_width - rad - 24.f, (float)g_height - rad - 24.f };
+    const float range = 160.f; // studs shown at full radius
+    dl->AddCircleFilled(c, rad, IM_COL32(10, 10, 14, 170), 48);
+    dl->AddCircle(c, rad, IM_COL32(255, 255, 255, 60), 48, 1.f);
+    dl->AddCircle(c, rad * 0.5f, IM_COL32(255, 255, 255, 30), 48, 1.f);
+    dl->AddLine({ c.x - rad, c.y }, { c.x + rad, c.y }, IM_COL32(255, 255, 255, 30));
+    dl->AddLine({ c.x, c.y - rad }, { c.x, c.y + rad }, IM_COL32(255, 255, 255, 30));
+    dl->AddCircleFilled(c, 2.5f, IM_COL32(140, 120, 255, 255));
+    // north tick rotated into view
+    {
+        float na = -yaw;
+        dl->AddLine({ c.x + sinf(na) * rad, c.y - cosf(na) * rad },
+                    { c.x + sinf(na) * (rad - 8.f), c.y - cosf(na) * (rad - 8.f) },
+                    IM_COL32(140, 120, 255, 200), 2.f);
+    }
+    for (auto& p : g_players)
+    {
+        if (p.invisible) continue;
+        float dx = p.rootWorld.x - lp.x, dz = p.rootWorld.z - lp.z;
+        float d = sqrtf(dx * dx + dz * dz);
+        if (d > range) continue;
+        // rotate so "up" on the radar = camera forward
+        float a = atan2f(dx, dz) - yaw;
+        float rr = (d / range) * rad;
+        float dxs = sinf(a) * rr, dys = -cosf(a) * rr;
+        ImU32 dc = p.teammate ? IM_COL32(80, 200, 120, 255)
+                 : (p.isNpc ? IM_COL32(220, 190, 90, 255) : IM_COL32(255, 80, 80, 255));
+        dl->AddCircleFilled({ c.x + dxs, c.y + dys }, 3.f, dc);
+    }
+}
+
+// ---------------- custom crosshair ----------------
+// full valex crosshair: types, size/thickness/gap/rotation, outline +
+// shadow, gradient, dynamic flags, pulsate/spin/rainbow
+
+static ImU32 HsvRainbow(float t)
+{
+    float h = fmodf(t, 1.f) * 6.f;
+    int i = (int)h;
+    float f = h - i;
+    float q = 1.f - f;
+    switch (i % 6)
+    {
+    case 0: return IM_COL32(255, (int)(255 * f), 0, 255);
+    case 1: return IM_COL32((int)(255 * q), 255, 0, 255);
+    case 2: return IM_COL32(0, 255, (int)(255 * f), 255);
+    case 3: return IM_COL32(0, (int)(255 * q), 255, 255);
+    case 4: return IM_COL32((int)(255 * f), 0, 255, 255);
+    default: return IM_COL32(255, 0, (int)(255 * q), 255);
+    }
+}
+
+static void DrawCrosshair(ImDrawList* dl)
+{
+    if (!g_cfg.xhOn) return;
+    float cx = g_localX, cy = g_localY;
+    if (cx <= 0.f || cy <= 0.f) return;
+    float t = (float)ImGui::GetTime();
+
+    // local velocity for the dynamic flags
+    float vel = 0.f;
+    if (g_cfg.xhDynGap || g_cfg.xhDynThick || g_cfg.xhDynColor)
+        vel = sqrtf(g_moveVel.x * g_moveVel.x + g_moveVel.z * g_moveVel.z);
+
+    float size = g_cfg.xhSize, thick = g_cfg.xhThick, gap = g_cfg.xhGap;
+    if (g_cfg.xhDynGap) gap += std::min(vel * 0.4f, 24.f);
+    if (g_cfg.xhDynThick) thick *= 1.f + 0.3f * sinf(t * 6.f);
+    if (g_cfg.xhPulse) size *= 1.f + 0.25f * sinf(t * g_cfg.xhPulseSpeed * 4.f);
+    float rot = g_cfg.xhRot * 0.0174533f;
+    if (g_cfg.xhSpin) rot += t * g_cfg.xhSpinSpeed * 0.0174533f;
+
+    ImU32 col = ImGui::ColorConvertFloat4ToU32(
+        { g_cfg.xhColor[0], g_cfg.xhColor[1], g_cfg.xhColor[2], g_cfg.xhAlpha });
+    if (g_cfg.xhRainbow)
+    {
+        ImU32 rb = HsvRainbow(t * g_cfg.xhRainbowSpeed);
+        col = (rb & 0xFFFFFF) | ((ImU32)(g_cfg.xhAlpha * 255.f) << 24);
+    }
+    if (g_cfg.xhDynColor && vel > 4.f)
+    {
+        ImU32 rb = HsvRainbow(vel * 0.02f);
+        col = (rb & 0xFFFFFF) | ((ImU32)(g_cfg.xhAlpha * 255.f) << 24);
+    }
+    ImU32 outC = ImGui::ColorConvertFloat4ToU32(
+        { g_cfg.xhOutColor[0], g_cfg.xhOutColor[1], g_cfg.xhOutColor[2], g_cfg.xhAlpha });
+    ImU32 shC = ImGui::ColorConvertFloat4ToU32(
+        { g_cfg.xhShadowColor[0], g_cfg.xhShadowColor[1], g_cfg.xhShadowColor[2], g_cfg.xhShadowA });
+    ImU32 gradB = ImGui::ColorConvertFloat4ToU32(
+        { g_cfg.xhGradB[0], g_cfg.xhGradB[1], g_cfg.xhGradB[2], g_cfg.xhAlpha });
+    ImU32 gradA = ImGui::ColorConvertFloat4ToU32(
+        { g_cfg.xhGradA[0], g_cfg.xhGradA[1], g_cfg.xhGradA[2], g_cfg.xhAlpha });
+
+    auto line = [&](ImVec2 a, ImVec2 b, ImU32 cc, float th) {
+        if (g_cfg.xhShadow > 0.f)
+            dl->AddLine({ a.x + g_cfg.xhShadow, a.y + g_cfg.xhShadow },
+                        { b.x + g_cfg.xhShadow, b.y + g_cfg.xhShadow }, shC, th);
+        if (g_cfg.xhOutThick > 0.f)
+            dl->AddLine(a, b, outC, th + g_cfg.xhOutThick * 2.f);
+        dl->AddLine(a, b, cc, th);
+    };
+
+    int type = g_cfg.xhType;
+    if (type == 0 || type == 3) // cross
+    {
+        for (int i = 0; i < 4; i++)
+        {
+            float a = rot + i * 1.5708f;
+            float dx = cosf(a), dy = sinf(a);
+            ImVec2 a0{ cx + dx * gap, cy + dy * gap };
+            ImVec2 a1{ cx + dx * (gap + size), cy + dy * (gap + size) };
+            if (g_cfg.xhUseGrad)
+            {
+                // fake gradient: outer half in gradient end color
+                ImVec2 mid{ cx + dx * (gap + size * 0.5f), cy + dy * (gap + size * 0.5f) };
+                line(a0, mid, gradA, thick);
+                line(mid, a1, gradB, thick);
+            }
+            else line(a0, a1, col, thick);
+        }
+    }
+    if (type == 1 || type == 3 || g_cfg.xhDot) // dot
+        dl->AddCircleFilled({ cx, cy }, std::max(1.f, thick), col);
+    if (type == 2) // circle
+    {
+        if (g_cfg.xhOutThick > 0.f)
+            dl->AddCircle({ cx, cy }, size, outC, 48, thick + g_cfg.xhOutThick * 2.f);
+        dl->AddCircle({ cx, cy }, size, col, 48, thick);
+    }
+}
+
+// notification toasts, top-center
+static void DrawNotifications(ImDrawList* dl)
+{
+    if (g_notifs.empty()) return;
+    double now = ImGui::GetTime();
+    float y = 60.f;
+    for (auto it = g_notifs.begin(); it != g_notifs.end();)
+    {
+        if (now > it->second) { it = g_notifs.erase(it); continue; }
+        float alpha = (float)std::min(1.0, it->second - now);
+        ImVec2 ts = ImGui::CalcTextSize(it->first.c_str());
+        float w = ts.x + 28.f, x = ((float)g_width - w) * 0.5f;
+        ImU32 a = (ImU32)(alpha * 255.f) << 24;
+        dl->AddRectFilled({ x, y }, { x + w, y + 26.f }, IM_COL32(15, 15, 20, 0) | (a * 0x8C / 255 << 24), 6.f);
+        dl->AddRect({ x, y }, { x + w, y + 26.f }, IM_COL32(140, 120, 255, 0) | a, 6.f, 0, 1.f);
+        dl->AddText({ x + 14.f, y + 6.f }, IM_COL32(235, 235, 245, 0) | a, it->first.c_str());
+        y += 32.f;
+        ++it;
+    }
+}
+
 // -------------------------------------------------------------- aimbot ----
 static bool g_aimRayValid = false;
 static Vec2 g_aimRayScreen{};
@@ -1425,16 +1966,40 @@ static void RunAimbot()
         eye = { lp.x, lp.y + 1.5f, lp.z };
     }
 
+    // sticky aim: once a target is acquired keep it while it stays valid
+    // instead of re-scanning every frame
+    static uintptr_t stickyAddr = 0;
+    const PlayerBox* stickyPb = nullptr;
+    if (g_cfg.aimbotSticky && stickyAddr)
+        stickyPb = FindPb(stickyAddr);
+
     for (auto& p : g_players)
     {
-        if (p.teammate && g_cfg.aimbotTeamCheck) continue;
-        if (g_cfg.aimbotHealthCheck && p.health <= 0.f) continue;
+        if (TargetFiltered(p, g_cfg.aimbotTeamCheck, true)) continue;
         if (g_cfg.aimbotRangeCheck && p.dist > g_cfg.aimbotRange) continue;
+        if (g_cfg.aimbotMinDistOn && p.dist < g_cfg.aimbotMinDist) continue;
         if (g_cfg.aimbotWallCheck && !g_occluders.empty() &&
             RayBlockedSamples(eye, { p.rootWorld.x, p.rootWorld.y + 1.f, p.rootWorld.z }) >= 2)
             continue;
 
+        // aim part: head / upper torso / root / closest-to-crosshair limb
         Vec3 aimWorld = p.headWorld;
+        if (g_cfg.aimbotPart == 1) aimWorld = p.upperWorld;
+        else if (g_cfg.aimbotPart == 2) aimWorld = p.rootWorld;
+        else if (g_cfg.aimbotPart == 3)
+        {
+            Vec2 hs0;
+            float bd0 = 1e9f;
+            const Vec3* parts[3] = { &p.headWorld, &p.upperWorld, &p.rootWorld };
+            for (auto* pp : parts)
+            {
+                if (sdk::WorldToScreen(*pp, hs0) && hs0.x != -1)
+                {
+                    float dd = (hs0.x - cx) * (hs0.x - cx) + (hs0.y - cy) * (hs0.y - cy);
+                    if (dd < bd0) { bd0 = dd; aimWorld = *pp; }
+                }
+            }
+        }
         if (g_cfg.aimbotPrediction)
         {
             float t = g_cfg.aimbotPredMs / 1000.f;
@@ -1444,15 +2009,40 @@ static void RunAimbot()
         }
         Vec2 hs;
         if (!sdk::WorldToScreen(aimWorld, hs) || hs.x == -1.f) continue;
-        float dx = hs.x - cx, dy = hs.y - cy;
+        float px = hs.x, py = hs.y;
+        // drop compensation: lift the aim point by amt px per 10 studs
+        if (g_cfg.aimbotDropComp)
+            py -= g_cfg.aimbotDropAmt * (p.dist / 10.f);
+        float dx = px - cx, dy = py - cy;
         float d = sqrtf(dx * dx + dy * dy);
         if (g_cfg.aimbotUseFov && d >= g_cfg.aimbotFov) continue;
         float metric = (g_cfg.aimbotSort == 1) ? p.dist :
                        (g_cfg.aimbotSort == 2) ? p.health :
                        (g_cfg.aimbotSort == 3) ? 0.f : d;
-        if (metric < bestMetric) { bestMetric = metric; bestD = d; best = &p; tx = hs.x; ty = hs.y; }
+        // blacklisted players always win target selection
+        if (g_blacklist.count(p.playerAddr)) metric = -1.f;
+        if (metric < bestMetric) { bestMetric = metric; bestD = d; best = &p; tx = px; ty = py; }
     }
-    if (!best) { g_aimbotHadTarget = false; g_aimRayValid = false; return; }
+
+    // sticky: if the marked target is still valid it overrides selection
+    if (stickyPb && !TargetFiltered(*stickyPb, g_cfg.aimbotTeamCheck, true))
+    {
+        Vec3 aimWorld = stickyPb->headWorld;
+        if (g_cfg.aimbotPart == 1) aimWorld = stickyPb->upperWorld;
+        else if (g_cfg.aimbotPart == 2) aimWorld = stickyPb->rootWorld;
+        Vec2 hs;
+        if (sdk::WorldToScreen(aimWorld, hs) && hs.x != -1)
+        {
+            best = stickyPb;
+            tx = hs.x; ty = hs.y;
+            if (g_cfg.aimbotDropComp)
+                ty -= g_cfg.aimbotDropAmt * (stickyPb->dist / 10.f);
+        }
+        else stickyPb = nullptr;
+    }
+    if (!best) { g_aimbotHadTarget = false; g_aimRayValid = false; stickyAddr = 0; return; }
+    if (g_cfg.aimbotSticky) stickyAddr = best->playerAddr;
+    else stickyAddr = 0;
 
     static DWORD lastLog = 0;
     if (GetTickCount() - lastLog > 2000)
@@ -1494,6 +2084,8 @@ static void RunAimbot()
             rawShY = std::cos(t * 11.1f) * g_cfg.aimbotShakeY;
             break;
         }
+        rawShX *= g_cfg.aimbotShakeAmt;
+        rawShY *= g_cfg.aimbotShakeAmt;
         float k = g_cfg.aimbotShakeSmooth;
         if (k > 0.01f)
         {
@@ -1505,11 +2097,26 @@ static void RunAimbot()
     }
     else { shX = 0.f; shY = 0.f; }
 
-    float dx = (tx + shX) - cx, dy = (ty + shY) - cy;
+    // path shaping: perpendicular displacement of the aim point.
+    // 0=straight 1=arc (quadratic bezier below) 2=sine wave
+    float ax = tx + shX, ay = ty + shY;
+    if (g_cfg.aimbotPath == 2)
+    {
+        float pdx = tx - cx, pdy = ty - cy;
+        float pl = sqrtf(pdx * pdx + pdy * pdy);
+        if (pl > 1.f)
+        {
+            float off = sinf((float)g_shakeTimer * 3.1f) * g_cfg.aimbotPathInt * pl * 0.35f;
+            ax += (-pdy / pl) * off;
+            ay += (pdx / pl) * off;
+        }
+    }
+
+    float dx = ax - cx, dy = ay - cy;
     float dist = sqrtf(dx * dx + dy * dy);
     if (dist <= g_cfg.aimbotDeadzone) return; // close enough: don't jitter/spiral
 
-    float mx, my;
+    float mx, my, fx = 1.f, fy = 1.f;
     if (g_cfg.aimbotSmoothMode == 1 && g_cfg.aimbotSmoothing)
     {
         // linear: constant capped step toward the target (px per 60fps frame)
@@ -1525,8 +2132,8 @@ static void RunAimbot()
         // fraction down as you close in, killing near-target oscillation.
         float sX = g_cfg.aimbotSmoothing ? g_cfg.aimbotSmoothX : 1.f;
         float sY = g_cfg.aimbotSmoothing ? g_cfg.aimbotSmoothY : 1.f;
-        float fx = 1.f - std::pow(1.f - sX, dt * 60.f);
-        float fy = 1.f - std::pow(1.f - sY, dt * 60.f);
+        fx = 1.f - std::pow(1.f - sX, dt * 60.f);
+        fy = 1.f - std::pow(1.f - sY, dt * 60.f);
         if (g_cfg.aimbotSmoothMode == 2 && g_cfg.aimbotSmoothing)
         {
             float scale = 0.35f + 0.65f * (dist / (dist + 120.f));
@@ -1536,6 +2143,55 @@ static void RunAimbot()
         mx = dx * fx * g_cfg.aimbotSpeed;
         my = dy * fy * g_cfg.aimbotSpeed;
     }
+
+    // curve easing on the pull itself: 0=linear 1=ease-out (fast start,
+    // settles on target) 2=ease-in (slow start, accelerates in)
+    if (g_cfg.aimbotCurve == 1)
+    {
+        float dn = std::min(1.f, sqrtf(mx * mx + my * my) / 90.f);
+        mx *= 0.4f + 0.6f * dn; my *= 0.4f + 0.6f * dn;
+    }
+    else if (g_cfg.aimbotCurve == 2)
+    {
+        float dn = std::min(1.f, sqrtf(mx * mx + my * my) / 90.f);
+        mx *= 0.2f + 0.8f * (1.f - dn); my *= 0.2f + 0.8f * (1.f - dn);
+    }
+
+    // arc path: route the pull through a quadratic bezier whose control
+    // point sits perpendicular to the straight line - visibly curved
+    static uintptr_t bezTarget = 0;
+    static float bezU = 0.f;
+    static Vec2 bezPrev{};
+    if (g_cfg.aimbotPath == 1)
+    {
+        if (bezTarget != best->playerAddr)
+        {
+            bezTarget = best->playerAddr;
+            bezU = 0.f;
+            bezPrev = { cx, cy };
+        }
+        bezU += g_cfg.aimbotSpeed * dt * 1.2f;
+        if (bezU > 1.f) bezU = 1.f;
+        float mxp = (cx + tx) * 0.5f, myp = (cy + ty) * 0.5f;
+        float pdx = tx - cx, pdy = ty - cy;
+        float pl = sqrtf(pdx * pdx + pdy * pdy);
+        if (pl > 1.f)
+        {
+            unsigned h = 0;
+            for (char ch : best->name) h = h * 31u + (unsigned char)ch;
+            float sgn = (h & 1u) ? 1.f : -1.f;
+            mxp += (-pdy / pl) * pl * g_cfg.aimbotPathInt * sgn;
+            myp += (pdx / pl) * pl * g_cfg.aimbotPathInt * sgn;
+        }
+        float u = bezU, v = 1.f - u;
+        Vec2 bp{ v * v * cx + 2 * v * u * mxp + u * u * tx,
+                 v * v * cy + 2 * v * u * myp + u * u * ty };
+        float bx = (bp.x - bezPrev.x) * fx;
+        float by = (bp.y - bezPrev.y) * fy;
+        bezPrev = bp;
+        if (bezU < 1.f) { mx = bx; my = by; }
+    }
+    else bezTarget = 0;
 
     if (g_cfg.aimbotHuman)
     {
@@ -1554,6 +2210,47 @@ static void RunAimbot()
         }
         mx += (Rand01() * 2.f - 1.f) * 0.6f;
         my += (Rand01() * 2.f - 1.f) * 0.6f;
+    }
+
+    // stabilization: hard step cap so the last stretch doesn't jitter
+    // around the point (stabStr = fraction of a 30px max step)
+    if (g_cfg.aimbotStab)
+    {
+        float cap = g_cfg.aimbotStabStr * 30.f;
+        float mm = sqrtf(mx * mx + my * my);
+        if (mm > cap && mm > 0.f) { mx *= cap / mm; my *= cap / mm; }
+    }
+
+    // speed stabilization: distance-scaled ceiling - far snaps can move
+    // faster, close-range holds stay smooth
+    if (g_cfg.aimbotSpeedStab)
+    {
+        float d = sqrtf((tx - cx) * (tx - cx) + (ty - cy) * (ty - cy));
+        float cap = g_cfg.aimbotStabSpeed * std::max(d * 0.15f, 5.f);
+        float mm = sqrtf(mx * mx + my * my);
+        if (mm > cap && mm > 0.f) { mx *= cap / mm; my *= cap / mm; }
+    }
+
+    // dpi restrictor: clamps the effective pull to a low-sensitivity
+    // ceiling (valex exposes a dpi value - we treat it as px/frame scale)
+    if (g_cfg.aimbotDpiRestrict)
+    {
+        float cap = g_cfg.aimbotDpiValue * 0.025f;
+        float mm = sqrtf(mx * mx + my * my);
+        if (mm > cap && mm > 0.f) { mx *= cap / mm; my *= cap / mm; }
+    }
+
+    // camera aim method: the dumper has no usable Camera.Rotation offset
+    // in the checked-in table (0x0) - fall back to mouse deltas which
+    // drive the camera through the normal input path
+    if (g_cfg.aimbotMethod == 1)
+    {
+        static bool warned = false;
+        if (!warned)
+        {
+            warned = true;
+            Log("[nyx] aimbot method=camera has no Camera.Rotation offset - using mouse deltas");
+        }
     }
     AimMove(mx, my);
 }
@@ -1594,6 +2291,9 @@ static void RunKillaura()
     {
         if (p.teammate && g_cfg.killauraTeamCheck) continue;
         if (g_cfg.killauraHealthCheck && p.health <= 0.f) continue;
+        if (IsWhitelisted(p.playerAddr)) continue;
+        if (p.invisible && g_cfg.aimbotInvisCheck) continue;
+        if (p.forcefield && g_cfg.aimbotFfCheck) continue;
         if (p.dist > g_cfg.killauraRange) continue;
 
         // lead the target by its velocity: the click lands ~90ms after the
@@ -1621,6 +2321,8 @@ static void RunKillaura()
             continue;
 
         float metric = d + p.dist * 0.35f;
+        // blacklist priority: marked targets win over closer ones
+        if (g_blacklist.count(p.playerAddr)) metric *= 0.4f;
         if (metric < bestMetric) { bestMetric = metric; best = &p; bestScreen = hs; }
     }
     if (!best) return;
@@ -2032,13 +2734,18 @@ static void RunMovement()
         g_mem.Write<Vec3>(fprim + OFF("Primitive", "AssemblyLinearVelocity"), { 0.f, 0.f, 0.f });
     flyWas = flyHeld;
 
-    // spin: hold key -> angular velocity around Y (experimental)
+    // spin: hold key -> angular velocity around the chosen axis
     static bool spinWas = false;
     bool spinHeld = g_cfg.spinOn && key_down(g_cfg.spinKey);
     uintptr_t sprim = spinHeld ? LocalHrpPrimitive() : 0;
     if (sprim)
-        g_mem.Write<Vec3>(sprim + OFF("Primitive", "AssemblyAngularVelocity"),
-                          { 0.f, g_cfg.spinSpeed / 57.2958f, 0.f });
+    {
+        float sp = g_cfg.spinSpeed / 57.2958f;
+        Vec3 av = g_cfg.spinAxis == 0 ? Vec3{ sp, 0.f, 0.f }
+                : g_cfg.spinAxis == 2 ? Vec3{ 0.f, 0.f, sp }
+                : Vec3{ 0.f, sp, 0.f };
+        g_mem.Write<Vec3>(sprim + OFF("Primitive", "AssemblyAngularVelocity"), av);
+    }
     else if (spinWas && fprim)
         g_mem.Write<Vec3>(fprim + OFF("Primitive", "AssemblyAngularVelocity"), { 0.f, 0.f, 0.f });
     spinWas = spinHeld;
@@ -2120,6 +2827,582 @@ static void RunAntiVoid()
     }
 }
 
+// ==================================================================
+// valex parity features - everything below implements the documented
+// feature set of the valex external on top of our existing primitives
+// ==================================================================
+
+// ---------------- teleport/primitive helpers ----------------
+
+struct Rot9 { float m[9]; };
+
+// write the local HRP primitive's transform - every teleport-style
+// exploit funnels through here so position/rotation/velocity stay
+// consistent (zeroing velocity keeps physics from re-integrating a tp)
+static bool WriteLocalTransform(const Vec3& pos, const Rot9* rot = nullptr)
+{
+    if (!g_localHrpAddr) return false;
+    uintptr_t prim = LocalHrpPrimitive();
+    if (!PrimSane(prim)) return false;
+    if (g_mem.ReadPtr(g_localHrpAddr + OFF("BasePart", "Primitive")) != prim)
+        return false; // prim died - never write into reused memory
+    g_mem.Write<Vec3>(prim + OFF("Primitive", "Position"), pos);
+    if (rot) g_mem.Write<Rot9>(prim + OFF("Primitive", "Rotation"), *rot);
+    Vec3 zero{};
+    g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"), zero);
+    return true;
+}
+
+// rotation matrix facing `dir` (roblox columns are right/up/-forward)
+static Rot9 RotFaceDir(const Vec3& dir)
+{
+    Vec3 f = dir;
+    float fl = sqrtf(f.x * f.x + f.y * f.y + f.z * f.z);
+    if (fl < 1e-4f) f = { 0.f, 0.f, -1.f };
+    else { f.x /= fl; f.y /= fl; f.z /= fl; }
+    Vec3 up{ 0.f, 1.f, 0.f };
+    Vec3 r{ up.y * f.z - up.z * f.y, up.z * f.x - up.x * f.z, up.x * f.y - up.y * f.x };
+    float rl = sqrtf(r.x * r.x + r.y * r.y + r.z * r.z);
+    if (rl < 1e-4f) r = { 1.f, 0.f, 0.f };
+    else { r.x /= rl; r.y /= rl; r.z /= rl; }
+    Vec3 u{ f.y * r.z - f.z * r.y, f.z * r.x - f.x * r.z, f.x * r.y - f.y * r.x };
+    Rot9 m{};
+    m.m[0] = r.x; m.m[1] = u.x; m.m[2] = -f.x;
+    m.m[3] = r.y; m.m[4] = u.y; m.m[5] = -f.y;
+    m.m[6] = r.z; m.m[7] = u.z; m.m[8] = -f.z;
+    return m;
+}
+
+// own character's part instances (noclip + highlight-local), recached
+// on respawn and at 1hz
+static std::vector<uintptr_t> g_localParts;
+static uintptr_t g_localPartsChar = 0;
+static DWORD g_localPartsAt = 0;
+static void RefreshLocalParts()
+{
+    auto& w = sdk::Get();
+    if (!w.localPlayer) { g_localParts.clear(); g_localPartsChar = 0; return; }
+    uintptr_t ch = g_mem.ReadPtr(w.localPlayer + OFF("Player", "ModelInstance"));
+    DWORD now = GetTickCount();
+    if (ch != g_localPartsChar || now >= g_localPartsAt)
+    {
+        g_localPartsChar = ch; g_localPartsAt = now + 1000;
+        g_localParts.clear();
+        if (ch)
+            for (auto& c : Instance(ch).GetChildren())
+                if (IsPartClass(c.GetClassName()) && g_localParts.size() < 64)
+                    g_localParts.push_back(c.addr);
+    }
+}
+
+// ray variant that returns the earliest hit distance (fraction 0..1
+// along eye->tgt) instead of a bool - click-tp needs the landing point
+static float RayHitT(const Vec3& eye, const Vec3& tgt)
+{
+    Vec3 d{ tgt.x - eye.x, tgt.y - eye.y, tgt.z - eye.z };
+    float best = -1.f;
+    for (auto& [addr, o] : g_occluders)
+    {
+        if (!o.prim) continue;
+        float mn[3] = { o.pos.x - o.size.x / 2, o.pos.y - o.size.y / 2, o.pos.z - o.size.z / 2 };
+        float mx[3] = { o.pos.x + o.size.x / 2, o.pos.y + o.size.y / 2, o.pos.z + o.size.z / 2 };
+        float o3[3] = { eye.x, eye.y, eye.z }, d3[3] = { d.x, d.y, d.z };
+        float tmin = 0.f, tmax = 1.f;
+        bool hit = true;
+        for (int i = 0; i < 3 && hit; i++)
+        {
+            if (fabsf(d3[i]) < 1e-6f)
+            {
+                if (o3[i] < mn[i] || o3[i] > mx[i]) hit = false;
+            }
+            else
+            {
+                float inv = 1.f / d3[i];
+                float t1 = (mn[i] - o3[i]) * inv, t2 = (mx[i] - o3[i]) * inv;
+                if (t1 > t2) { float t = t1; t1 = t2; t2 = t; }
+                if (t1 > tmin) tmin = t1;
+                if (t2 < tmax) tmax = t2;
+                if (tmin > tmax) hit = false;
+            }
+        }
+        if (hit && tmin <= tmax && tmin < 1.f && tmax > 0.f && tmin > 0.02f)
+            if (best < 0.f || tmin < best) best = tmin;
+    }
+    return best;
+}
+
+// ---------------- exploit suite ----------------
+// noclip / infinite jump / ctrl+click tp / anti-fling / float /
+// cframe speed / auto strafe / hip height / high-tp loop /
+// kill all / unfair / mass tp / anti-aim
+
+static void RunExploits()
+{
+    if (!g_mem.IsAttached() || !GameFocused() || g_cfg.menuVisible) return;
+    bool bw = IsBedWars();
+    DWORD now = GetTickCount();
+    uintptr_t prim = g_localHrpAddr ? LocalHrpPrimitive() : 0;
+
+    // ---- noclip: clear CanCollide on our own parts' prim flags ----
+    {
+        static bool was = false;
+        static bool toggled = false, wasDown = false;
+        static std::unordered_map<uintptr_t, uint32_t> origFlags;
+        bool held = g_cfg.noclipOn && bw &&
+            ActKey(g_cfg.noclipKey, g_cfg.noclipMode, toggled, wasDown);
+        uintptr_t flO = OFF("Primitive", "Flags");
+        uintptr_t ccBit = OFF("PrimitiveFlags", "CanCollide");
+        if (!ccBit) ccBit = 0x8;
+        if (held && flO)
+        {
+            RefreshLocalParts();
+            for (uintptr_t part : g_localParts)
+            {
+                uintptr_t p2 = g_mem.ReadPtr(part + OFF("BasePart", "Primitive"));
+                if (!PrimSane(p2)) continue;
+                if (!origFlags.count(part))
+                    origFlags[part] = g_mem.Read<uint32_t>(p2 + flO);
+                uint32_t f = g_mem.Read<uint32_t>(p2 + flO);
+                if (f & ccBit) g_mem.Write<uint32_t>(p2 + flO, f & ~ccBit);
+            }
+            // noclip speed: scale the existing velocity by the factor
+            if (g_cfg.noclipSpeed != 1.f && prim)
+            {
+                Vec3 v = g_mem.Read<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"));
+                g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"),
+                    { v.x * g_cfg.noclipSpeed, v.y, v.z * g_cfg.noclipSpeed });
+            }
+        }
+        else if (was || !origFlags.empty())
+        {
+            for (auto& [part, f] : origFlags)
+            {
+                uintptr_t p2 = g_mem.ReadPtr(part + OFF("BasePart", "Primitive"));
+                if (PrimSane(p2)) g_mem.Write<uint32_t>(p2 + flO, f);
+            }
+            origFlags.clear();
+        }
+        was = held;
+    }
+
+    // ---- infinite jump: key edge while airborne -> upward velocity ----
+    {
+        static bool toggled = false, wasDown = false, prevKey = false;
+        bool active = g_cfg.infJumpOn && bw &&
+            ActKey(g_cfg.infJumpKey, g_cfg.infJumpMode, toggled, wasDown);
+        bool down = key_down(g_cfg.infJumpKey);
+        bool edge = down && !prevKey;
+        prevKey = down;
+        if (active && (g_cfg.infJumpMode == 1 ? edge : down) && prim)
+        {
+            Vec3 v = g_mem.Read<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"));
+            v.y = g_cfg.infJumpHeight;
+            g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"), v);
+        }
+    }
+
+    // ---- ctrl+click tp: teleport along the camera ray to the first
+    // solid hit (or max distance) ----
+    {
+        static bool prevClick = false;
+        bool click = g_cfg.clickTpOn && key_down(VK_CONTROL) && key_down(VK_LBUTTON);
+        bool edge = click && !prevClick;
+        prevClick = click;
+        if (g_cfg.clickTpOn && edge && bw)
+        {
+            sdk::Projector pj;
+            if (pj.Init())
+            {
+                Vec3 fwd, right, up;
+                CamBasis(pj, fwd, right, up);
+                Vec3 camPos = pj.camPos;
+                Vec3 farPt{ camPos.x + fwd.x * g_cfg.clickTpDist,
+                            camPos.y + fwd.y * g_cfg.clickTpDist,
+                            camPos.z + fwd.z * g_cfg.clickTpDist };
+                UpdateOccluders();
+                float t = RayHitT(camPos, farPt);
+                float frac = (t > 0.f) ? t - 0.02f : 1.f;
+                Vec3 dst{ camPos.x + (farPt.x - camPos.x) * frac,
+                          camPos.y + (farPt.y - camPos.y) * frac + 3.f,
+                          camPos.z + (farPt.z - camPos.z) * frac };
+                if (g_cfg.antiFlingResetTp)
+                {
+                    Vec3 zero{};
+                    if (prim) g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"), zero);
+                }
+                WriteLocalTransform(dst);
+            }
+        }
+    }
+
+    // ---- anti-fling: clamp crazy velocity / restore stable position ----
+    {
+        static Vec3 stablePos{};
+        static DWORD stableAt = 0;
+        if (g_cfg.antiFlingOn && prim)
+        {
+            Vec3 v = g_mem.Read<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"));
+            float mag = sqrtf(v.x * v.x + v.y * v.y + v.z * v.z);
+            Vec3 pos = g_mem.Read<Vec3>(prim + OFF("Primitive", "Position"));
+            if (mag < g_cfg.antiFlingVel * 0.7f && now - stableAt > 250)
+            { stablePos = pos; stableAt = now; }
+            if (mag > g_cfg.antiFlingVel)
+            {
+                if (g_cfg.antiFlingResetVel)
+                {
+                    Vec3 zero{};
+                    g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"), zero);
+                    g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyAngularVelocity"), zero);
+                }
+                if (g_cfg.antiFlingMode == 1 && g_cfg.antiFlingStab && stableAt)
+                    g_mem.Write<Vec3>(prim + OFF("Primitive", "Position"), stablePos);
+            }
+        }
+        else stableAt = 0;
+    }
+
+    // ---- float: hold/toggle key -> hover/bob while airborne ----
+    {
+        static bool toggled = false, wasDown = false;
+        bool down = key_down(g_cfg.floatKey);
+        if (g_cfg.floatKeyMode == 1 && down && !wasDown) toggled = !toggled;
+        bool active = g_cfg.floatOn && bw && (g_cfg.floatKeyMode == 1 ? toggled : down);
+        wasDown = down;
+        if (active && prim)
+        {
+            double t = (double)now / 1000.0;
+            float vy = 0.f;
+            switch (g_cfg.floatPattern)
+            {
+            case 0: vy = sinf((float)(t * 2.0) * g_cfg.floatSpeed) * 2.f * g_cfg.floatIntensity; break; // hover bob
+            case 1: vy = sinf((float)(t * 3.1) * g_cfg.floatSpeed) * 8.f * g_cfg.floatIntensity; break; // wave
+            case 2: vy = (fmod(t * g_cfg.floatSpeed, 1.0) < 0.5 ? 10.f : -10.f) * g_cfg.floatIntensity; break; // bounce
+            }
+            Vec3 v = g_mem.Read<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"));
+            v.y = vy;
+            float hs = sqrtf(v.x * v.x + v.z * v.z);
+            if (hs > g_cfg.floatMaxSpeed)
+            {
+                float s = g_cfg.floatMaxSpeed / hs;
+                v.x *= s; v.z *= s;
+            }
+            g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"), v);
+        }
+    }
+
+    // ---- cframe speed: position nudge along current move direction ----
+    if (g_cfg.cframeSpeedOn && bw && prim)
+    {
+        Vec3 v = g_mem.Read<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"));
+        float hs = sqrtf(v.x * v.x + v.z * v.z);
+        if (hs > 4.f)
+        {
+            Vec3 pos = g_mem.Read<Vec3>(prim + OFF("Primitive", "Position"));
+            float step = g_cfg.cframeSpeed * g_frameDt;
+            pos.x += v.x / hs * step * 60.f;
+            pos.z += v.z / hs * step * 60.f;
+            g_mem.Write<Vec3>(prim + OFF("Primitive", "Position"), pos);
+        }
+    }
+
+    // ---- auto strafe: alternating lateral velocity while moving ----
+    {
+        static float s_phase = 0.f;
+        if (g_cfg.autoStrafeOn && bw && prim)
+        {
+            Vec3 v = g_mem.Read<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"));
+            float hs = sqrtf(v.x * v.x + v.z * v.z);
+            if (hs > 4.f)
+            {
+                s_phase += g_frameDt * 8.f;
+                float sgn = sinf(s_phase) > 0.f ? 1.f : -1.f;
+                Vec3 side{ -v.z / hs * sgn * g_cfg.autoStrafeSpeed,
+                           v.y, v.x / hs * sgn * g_cfg.autoStrafeSpeed };
+                g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"), side);
+            }
+        }
+        else s_phase = 0.f;
+    }
+
+    // ---- hip height ----
+    {
+        uintptr_t hhO = OFF("Humanoid", "HipHeight");
+        if (hhO)
+        {
+            uintptr_t hum = LocalHumanoid();
+            if (hum)
+            {
+                static float origHip = -1.f;
+                if (g_cfg.hipHeightOn)
+                {
+                    if (origHip < 0.f) origHip = g_mem.Read<float>(hum + hhO);
+                    g_mem.Write<float>(hum + hhO, g_cfg.hipHeight);
+                }
+                else if (origHip >= 0.f)
+                {
+                    g_mem.Write<float>(hum + hhO, origHip);
+                    origHip = -1.f;
+                }
+            }
+        }
+    }
+
+    // ---- high tp loop: repeated vertical teleports while active ----
+    {
+        static bool toggled = false, wasDown = false;
+        static Vec3 basePos{};
+        static bool haveBase = false, upPhase = false;
+        static DWORD lastStep = 0;
+        bool active = g_cfg.highTpOn && bw &&
+            ActKey(g_cfg.highTpKey, g_cfg.highTpMode, toggled, wasDown);
+        if (active && prim)
+        {
+            if (!haveBase)
+            {
+                basePos = g_mem.Read<Vec3>(prim + OFF("Primitive", "Position"));
+                haveBase = true;
+            }
+            DWORD stepMs = (DWORD)(400.f / g_cfg.highTpIntensity);
+            if (now - lastStep >= stepMs)
+            {
+                lastStep = now;
+                upPhase = !upPhase;
+                Vec3 dst = upPhase
+                    ? Vec3{ basePos.x, basePos.y + g_cfg.highTpHeight, basePos.z }
+                    : basePos;
+                WriteLocalTransform(dst);
+            }
+        }
+        else if (haveBase)
+        {
+            if (g_cfg.highTpReset) WriteLocalTransform(basePos);
+            haveBase = false; upPhase = false;
+        }
+    }
+
+    // ---- unfair: loop-teleport behind the current aimbot target ----
+    if (g_cfg.unfairOn && bw && g_aimbotHadTarget && prim)
+    {
+        static DWORD lastTp = 0;
+        if (now - lastTp > 400)
+        {
+            const PlayerBox* tb = nullptr;
+            float bd = 1e9f;
+            for (auto& p : g_players)
+            {
+                if (TargetFiltered(p, g_cfg.aimbotTeamCheck, true)) continue;
+                if (p.dist < bd) { bd = p.dist; tb = &p; }
+            }
+            if (tb && tb->hrpAddr)
+            {
+                lastTp = now;
+                Vec3 lk = tb->lookDir;
+                if (lk.x == 0 && lk.z == 0) lk = { 0, 0, 1 };
+                Vec3 dst{ tb->rootWorld.x - lk.x * 3.f,
+                          tb->rootWorld.y + 1.f,
+                          tb->rootWorld.z - lk.z * 3.f };
+                Rot9 rot = RotFaceDir({ tb->rootWorld.x - dst.x, 0.f, tb->rootWorld.z - dst.z });
+                WriteLocalTransform(dst, &rot);
+            }
+        }
+    }
+
+    // ---- kill all: cycle-teleport to each enemy in sequence ----
+    {
+        static bool was = false;
+        static size_t idx = 0;
+        static DWORD enterAt = 0, cycleWait = 0;
+        if (g_cfg.killAllOn && bw && prim)
+        {
+            std::vector<const PlayerBox*> targets;
+            for (auto& p : g_players)
+            {
+                if (TargetFiltered(p, g_cfg.killAllSkipTeam, g_cfg.killAllSkipWl)) continue;
+                targets.push_back(&p);
+            }
+            if (!targets.empty())
+            {
+                if (!was) { idx = 0; enterAt = now; }
+                if (idx >= targets.size()) idx = 0;
+                const PlayerBox* tb = targets[idx];
+                // stay at each target for player-duration, then next
+                if (now - enterAt >= (DWORD)(g_cfg.killAllDur * 1000.f))
+                {
+                    idx++;
+                    enterAt = now;
+                    if (idx >= targets.size())
+                    {
+                        idx = 0;
+                        cycleWait = now + (DWORD)(g_cfg.killAllCycle * 1000.f);
+                    }
+                }
+                else if (now >= cycleWait && tb->hrpAddr)
+                {
+                    Vec3 lk = tb->lookDir;
+                    if (lk.x == 0.f && lk.z == 0.f) lk = { 0, 0, 1 };
+                    Vec3 dst;
+                    switch (g_cfg.killAllPos)
+                    {
+                    case 1: dst = { tb->rootWorld.x, tb->rootWorld.y + g_cfg.killAllDist, tb->rootWorld.z }; break;
+                    case 2: dst = { tb->rootWorld.x, tb->rootWorld.y - g_cfg.killAllDist, tb->rootWorld.z }; break;
+                    default: dst = { tb->rootWorld.x - lk.x * g_cfg.killAllDist,
+                                     tb->rootWorld.y + 0.5f,
+                                     tb->rootWorld.z - lk.z * g_cfg.killAllDist }; break;
+                    }
+                    if (g_cfg.killAllRand)
+                    {
+                        dst.x += (Rand01() - 0.5f) * 4.f;
+                        dst.z += (Rand01() - 0.5f) * 4.f;
+                    }
+                    Rot9 rot = RotFaceDir({ tb->rootWorld.x - dst.x, 0.f, tb->rootWorld.z - dst.z });
+                    WriteLocalTransform(dst, g_cfg.killAllLook ? &rot : nullptr);
+                }
+            }
+            was = true;
+        }
+        else if (was) { was = false; idx = 0; }
+    }
+
+    // ---- mass tp: pull every valid enemy toward our position (local
+    // effect only - writes their prim positions, flagged buggy upstream)
+    {
+        static bool toggled = false, wasDown = false;
+        static DWORD lastWave = 0;
+        bool active = g_cfg.massTpOn && bw &&
+            ActKey(g_cfg.massTpKey, g_cfg.massTpMode, toggled, wasDown);
+        if (active && now - lastWave >= (DWORD)(g_cfg.massTpCooldown * 1000.f))
+        {
+            lastWave = now;
+            Vec3 lp = CachedLocalPos();
+            for (auto& p : g_players)
+            {
+                if (TargetFiltered(p, g_cfg.massTpSkipTeam, g_cfg.massTpSkipWl)) continue;
+                if (!p.hrpAddr) continue;
+                uintptr_t pprim = g_mem.ReadPtr(p.hrpAddr + OFF("BasePart", "Primitive"));
+                if (!PrimSane(pprim)) continue;
+                g_mem.Write<Vec3>(pprim + OFF("Primitive", "Position"),
+                    { lp.x + (Rand01() - 0.5f) * g_cfg.massTpDist,
+                      lp.y + g_cfg.massTpHeight,
+                      lp.z + (Rand01() - 0.5f) * g_cfg.massTpDist });
+            }
+        }
+    }
+
+    // ---- anti-aim: jittered angular velocity on our own root so enemy
+    // aim assistance can't hold a stable lock ----
+    if (g_cfg.antiAimOn && bw && prim)
+    {
+        static DWORD lastJit = 0;
+        if (now - lastJit > 90)
+        {
+            lastJit = now;
+            g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyAngularVelocity"),
+                { (Rand01() - 0.5f) * 30.f, (Rand01() - 0.5f) * 60.f, (Rand01() - 0.5f) * 30.f });
+        }
+    }
+}
+
+// ---------------- player list actions ----------------
+// continuous actions on a chosen player: spectate / orbit / auto hump /
+// head top. teleport is a one-shot applied immediately in the menu.
+
+static uintptr_t g_spectateTarget = 0, g_orbitTarget = 0, g_humpTarget = 0, g_headTopTarget = 0;
+
+static void RunPlayerActions()
+{
+    if (!g_mem.IsAttached() || !GameFocused() || g_cfg.menuVisible) return;
+    auto& w = sdk::Get();
+
+    // spectate: write the enemy humanoid into CameraSubject, restore ours
+    // when turned off. CameraType is left alone - Custom keeps working.
+    {
+        static uintptr_t prevSubj = 0;
+        uintptr_t subjO = OFF("Camera", "CameraSubject");
+        if (w.camera && subjO)
+        {
+            if (g_spectateTarget)
+            {
+                uintptr_t hum = 0;
+                auto it = g_cache.find(g_spectateTarget);
+                if (it != g_cache.end()) hum = it->second.humanoid;
+                if (hum)
+                {
+                    if (!prevSubj) prevSubj = g_mem.ReadPtr(w.camera + subjO);
+                    g_mem.Write<uintptr_t>(w.camera + subjO, hum);
+                }
+            }
+            else if (prevSubj)
+            {
+                g_mem.Write<uintptr_t>(w.camera + subjO, prevSubj);
+                prevSubj = 0;
+            }
+        }
+        else g_spectateTarget = 0;
+    }
+
+    // orbit / auto hump / head top share the teleport writer
+    if (g_orbitTarget)
+    {
+        if (const PlayerBox* tb = FindPb(g_orbitTarget))
+        {
+            double t = (double)GetTickCount() / 1000.0 * g_cfg.orbitSpeed;
+            Vec3 dst{ tb->rootWorld.x + cosf((float)t) * 3.5f,
+                      tb->rootWorld.y + 0.5f,
+                      tb->rootWorld.z + sinf((float)t) * 3.5f };
+            Rot9 rot = RotFaceDir({ tb->rootWorld.x - dst.x, 0.f, tb->rootWorld.z - dst.z });
+            WriteLocalTransform(dst, &rot);
+        }
+        else g_orbitTarget = 0;
+    }
+    if (g_humpTarget)
+    {
+        if (const PlayerBox* tb = FindPb(g_humpTarget))
+        {
+            double t = (double)GetTickCount() / 1000.0;
+            Vec3 lk = tb->lookDir;
+            if (lk.x == 0.f && lk.z == 0.f) lk = { 0, 0, 1 };
+            float bob = sinf((float)(t * 9.0)) * 0.5f;
+            Vec3 dst{ tb->rootWorld.x - lk.x * (1.3f + bob),
+                      tb->rootWorld.y + 0.2f,
+                      tb->rootWorld.z - lk.z * (1.3f + bob) };
+            WriteLocalTransform(dst);
+        }
+        else g_humpTarget = 0;
+    }
+    if (g_headTopTarget)
+    {
+        if (const PlayerBox* tb = FindPb(g_headTopTarget))
+            WriteLocalTransform({ tb->headWorld.x, tb->headWorld.y + 2.2f, tb->headWorld.z });
+        else g_headTopTarget = 0;
+    }
+}
+
+// one-shot teleport to a player (player list button)
+static void TeleportToPlayer(uintptr_t playerAddr)
+{
+    if (const PlayerBox* tb = FindPb(playerAddr))
+        WriteLocalTransform({ tb->rootWorld.x, tb->rootWorld.y + 2.f, tb->rootWorld.z });
+}
+
+// ---------------- game features ----------------
+// custom fov write (camera + replicated player fov), game detection
+// notifications handled in the frame loop
+
+static DWORD g_lastFovWrite = 0;
+static void RunGameFeatures()
+{
+    auto& w = sdk::Get();
+    DWORD now = GetTickCount();
+    if (g_cfg.customFov && now - g_lastFovWrite > 500)
+    {
+        g_lastFovWrite = now;
+        uintptr_t fovO = OFF("Camera", "FieldOfView");
+        if (fovO && w.camera) g_mem.Write<float>(w.camera + fovO, g_cfg.fovValue);
+        uintptr_t pfO = OFF("Player", "CameraFieldOfView");
+        if (pfO && w.localPlayer) g_mem.Write<float>(w.localPlayer + pfO, g_cfg.fovValue);
+    }
+}
+
 // ------------------------------------------------------------------ HUD ---
 // Everything drawn on screen outside the menu is gated by the master
 // hudEnabled switch (Config tab -> ON-SCREEN HUD), then by its own toggle.
@@ -2148,7 +3431,10 @@ static void DrawWatermark(const NyxPalette& p)
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     ImU32 dim = ImGui::ColorConvertFloat4ToU32(p.textDim);
     ImU32 pri = ImGui::ColorConvertFloat4ToU32(p.text);
-    ImU32 acc = ImGui::ColorConvertFloat4ToU32(p.accent);
+    ImU32 acc = g_cfg.watermarkUseCustom
+        ? ImGui::ColorConvertFloat4ToU32(
+              { g_cfg.watermarkColor[0], g_cfg.watermarkColor[1], g_cfg.watermarkColor[2], 1.f })
+        : ImGui::ColorConvertFloat4ToU32(p.accent);
     float pulse = g_cfg.uiAnimations ? 0.75f + 0.25f * sinf((float)ImGui::GetTime() * 4.f) : 1.f;
     ImU32 grn = ImGui::ColorConvertFloat4ToU32({ p.green.x, p.green.y, p.green.z, pulse });
     ImU32 red = ImGui::ColorConvertFloat4ToU32(p.red);
@@ -2193,11 +3479,13 @@ static void DrawKeybindList(const NyxPalette& p)
         { "Aimbot", g_cfg.aimbotKey, kActModes[g_cfg.aimbotMode], g_aimbotActive, g_cfg.aimbotEnabled },
         { "Killaura", g_cfg.killauraKey, kActModes[g_cfg.killauraMode], g_killauraActive, g_cfg.killauraEnabled },
         { "Hitbox", g_cfg.hitboxKey, kActModes[g_cfg.hitboxMode], g_hitboxActive, g_cfg.hitboxEnabled },
+        { "Noclip", g_cfg.noclipKey, kActModes[g_cfg.noclipMode], g_cfg.noclipOn && key_down(g_cfg.noclipKey), g_cfg.noclipOn },
         { "Fly",    g_cfg.flyKey,    "Hold", g_cfg.flyOn && key_down(g_cfg.flyKey), g_cfg.flyOn },
         { "Spin",   g_cfg.spinKey,   "Hold", g_cfg.spinOn && key_down(g_cfg.spinKey), g_cfg.spinOn },
+        { "Float",  g_cfg.floatKey,  g_cfg.floatKeyMode == 1 ? "Toggle" : "Hold", g_cfg.floatOn && key_down(g_cfg.floatKey), g_cfg.floatOn },
         { "Menu",   g_cfg.menuKey,   "Toggle", false, true },
     };
-    char texts[6][64];
+    char texts[8][64];
     int n = 0;
     float maxW = 0.f;
     for (auto& r : rows)
@@ -2366,6 +3654,28 @@ static void DrawAimbotTab(const NyxPalette& p)
     NyxSliderFloat("Range##aim", &g_cfg.aimbotRange, 5.f, 200.f, "%.0f st");
     const char* sortModes[] = { "Crosshair FOV", "Nearest", "Lowest HP", "None" };
     NyxCombo("Priority##sort", &g_cfg.aimbotSort, sortModes, 4);
+    const char* aimParts[] = { "Head", "Upper Torso", "Root Part", "Closest limb" };
+    NyxCombo("Aim part##aimp", &g_cfg.aimbotPart, aimParts, 4);
+    NyxToggle("Sticky aim", &g_cfg.aimbotSticky, p);
+    NyxToggle("Min distance", &g_cfg.aimbotMinDistOn, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.aimbotMinDistOn);
+    NyxSliderFloat("Min studs##aimd", &g_cfg.aimbotMinDist, 0.f, 50.f, "%.0f st");
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    const char* aimMethods[] = { "Mouse move", "Camera write" };
+    NyxCombo("Method##aimmeth", &g_cfg.aimbotMethod, aimMethods, 2);
+
+    NyxSection("PATH", &p);
+    const char* aimCurves[] = { "Linear", "Ease-out", "Ease-in" };
+    NyxCombo("Curve##aimc", &g_cfg.aimbotCurve, aimCurves, 3);
+    const char* aimPaths[] = { "Straight", "Arc", "Sine wave" };
+    NyxCombo("Path##aimpa", &g_cfg.aimbotPath, aimPaths, 3);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(g_cfg.aimbotPath == 0);
+    NyxSliderFloat("Path strength", &g_cfg.aimbotPathInt, 0.f, 1.f, "%.2f");
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
 
     NyxSection("SMOOTHING", &p);
     NyxToggle("Smoothing", &g_cfg.aimbotSmoothing, p);
@@ -2388,6 +3698,18 @@ static void DrawAimbotTab(const NyxPalette& p)
     NyxSliderFloat("Aim speed", &g_cfg.aimbotSpeed, 0.1f, 5.f, "%.1fx");
     NyxSliderFloat("Deadzone##dz", &g_cfg.aimbotDeadzone, 0.f, 15.f, "%.0f px");
     ImGui::TextDisabled("Deadzone: stop moving when within this many px of target.");
+    NyxToggle("Stabilization", &g_cfg.aimbotStab, p);
+    ImGui::BeginDisabled(!g_cfg.aimbotStab);
+    NyxSliderFloat("Strength##stab", &g_cfg.aimbotStabStr, 0.05f, 1.f, "%.2f");
+    ImGui::EndDisabled();
+    NyxToggle("Speed stabilization", &g_cfg.aimbotSpeedStab, p);
+    ImGui::BeginDisabled(!g_cfg.aimbotSpeedStab);
+    NyxSliderFloat("Amount##sstab", &g_cfg.aimbotStabSpeed, 0.1f, 5.f, "%.1f");
+    ImGui::EndDisabled();
+    NyxToggle("DPI restrictor", &g_cfg.aimbotDpiRestrict, p);
+    ImGui::BeginDisabled(!g_cfg.aimbotDpiRestrict);
+    NyxSliderFloat("DPI##aimdpi", &g_cfg.aimbotDpiValue, 100.f, 3200.f, "%.0f");
+    ImGui::EndDisabled();
     ImGui::Unindent(12.f);
 
     NyxSection("HUMANIZATION", &p);
@@ -2401,6 +3723,7 @@ static void DrawAimbotTab(const NyxPalette& p)
     NyxSliderFloat("Shake Y", &g_cfg.aimbotShakeY, 0.f, 10.f, "%.1f");
     NyxSliderFloat("Shake speed##shspeed", &g_cfg.aimbotShakeSpeed, 0.1f, 4.f, "%.1fx");
     NyxSliderFloat("Shake smoothing##shsmooth", &g_cfg.aimbotShakeSmooth, 0.f, 0.95f, "%.2f");
+    NyxSliderFloat("Shake amount##shamt", &g_cfg.aimbotShakeAmt, 0.1f, 3.f, "%.2fx");
     ImGui::EndDisabled();
     ImGui::TextDisabled("Shake smoothing filters the shake (Random mode wanders smoothly).");
     ImGui::Unindent(12.f);
@@ -2408,6 +3731,7 @@ static void DrawAimbotTab(const NyxPalette& p)
     ImGui::Indent(12.f);
     ImGui::BeginDisabled(!g_cfg.aimbotPrediction);
     NyxSliderFloat("Lead ms", &g_cfg.aimbotPredMs, 0.f, 400.f, "%.0f ms");
+    NyxToggle("Drop compensation", &g_cfg.aimbotDropComp, p);
     ImGui::EndDisabled();
     ImGui::Unindent(12.f);
     NyxToggle("Raycast debug ray", &g_cfg.aimbotRaycast, p);
@@ -2418,12 +3742,23 @@ static void DrawAimbotTab(const NyxPalette& p)
     NyxToggle("Health check", &g_cfg.aimbotHealthCheck, p);
     NyxToggle("Range check", &g_cfg.aimbotRangeCheck, p);
     NyxToggle("Wall check", &g_cfg.aimbotWallCheck, p);
+    NyxToggle("Ignore invisible", &g_cfg.aimbotInvisCheck, p);
+    NyxToggle("Ignore forcefield", &g_cfg.aimbotFfCheck, p);
     NyxToggle("Trigger assist", &g_cfg.triggerAssist, p);
     ImGui::Indent(12.f);
     ImGui::BeginDisabled(!g_cfg.triggerAssist);
     NyxToggle("Trigger wall", &g_cfg.triggerWall, p);
     ImGui::EndDisabled();
     ImGui::Unindent(12.f);
+}
+
+static void NyxColorRow(const char* label, float col[3])
+{
+    if (!NyxMatches(label)) return;
+    char disp[64];
+    NyxStripId(label, disp, sizeof(disp));
+    ImGui::ColorEdit3(disp, col,
+        ImGuiColorEditFlags_NoInputs);
 }
 
 static void DrawVisualsTab(const NyxPalette& p)
@@ -2433,12 +3768,38 @@ static void DrawVisualsTab(const NyxPalette& p)
 
     NyxSection("PLAYERS", &p);
     NyxToggle("Box ESP", &g_cfg.espBox, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.espBox);
+    const char* boxMeths[] = { "2D", "3D" };
+    NyxCombo("Method##boxm", &g_cfg.espBoxMethod, boxMeths, 2);
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
     NyxToggle("Name", &g_cfg.espName, p);
     NyxToggle("Distance", &g_cfg.espDistance, p);
     NyxToggle("Health bar", &g_cfg.espHealth, p);
     NyxToggle("Snaplines", &g_cfg.espSnaplines, p);
     NyxToggle("Team check", &g_cfg.espTeamCheck, p);
     NyxToggle("Show teammates", &g_cfg.espShowTeammates, p);
+    NyxToggle("Tool ESP", &g_cfg.espTool, p);
+    NyxToggle("Team tag", &g_cfg.espTeamEsp, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.espTeamEsp);
+    const char* teamPos[] = { "Above name", "Below box" };
+    NyxCombo("Position##tpos", &g_cfg.espTeamPos, teamPos, 2);
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+
+    NyxSection("3D SHAPES", &p);
+    NyxToggle("Head shape", &g_cfg.espHead3d, p);
+    NyxToggle("Chest shape", &g_cfg.espChest3d, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.espHead3d && !g_cfg.espChest3d);
+    const char* shapeKinds[] = { "Box", "Sphere" };
+    NyxCombo("Head##hshape", &g_cfg.espHeadShape, shapeKinds, 2);
+    NyxCombo("Chest##cshape", &g_cfg.espChestShape, shapeKinds, 2);
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    NyxToggle("Radar", &g_cfg.espRadar, p);
 
     NyxSection("KIT & HITBOX", &p);
     NyxToggle("Kit label", &g_cfg.espKit, p);
@@ -2466,6 +3827,26 @@ static void DrawVisualsTab(const NyxPalette& p)
     NyxToggle("Vis rays", &g_cfg.espVisRay, p);
     NyxToggle("Chams", &g_cfg.espChams, p);
     NyxToggle("Skeleton", &g_cfg.espSkeleton, p);
+    NyxToggle("Velocity trails", &g_cfg.espVelocity, p);
+    NyxToggle("Trails", &g_cfg.espTrails, p);
+    NyxToggle("Look lines", &g_cfg.espLookLine, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.espLookLine);
+    NyxColorRow("Look color##lkcol", g_cfg.espLookColor);
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    NyxToggle("Direction arrows", &g_cfg.espDirArrow, p);
+    NyxToggle("Beacons", &g_cfg.espBeacons, p);
+    NyxToggle("Ping waves", &g_cfg.espPingWave, p);
+    NyxToggle("Offscreen arrows", &g_cfg.espOffscreen, p);
+    NyxToggle("Dick ESP", &g_cfg.espDick, p);
+    NyxColorRow("Box color##bcol", g_cfg.espBoxColor);
+    NyxColorRow("Team##tcol", g_cfg.espTeamCol);
+    NyxColorRow("Enemy##ecol", g_cfg.espEnemyCol);
+
+    NyxSection("LOCAL PLAYER", &p);
+    NyxToggle("Circle", &g_cfg.espLocalCircle, p);
+    NyxToggle("Highlight", &g_cfg.espHighlightLocal, p);
 }
 
 static void DrawHitboxTab(const NyxPalette& p)
@@ -2532,9 +3913,441 @@ static void DrawMovementTab(const NyxPalette& p)
     ImGui::BeginDisabled(!g_cfg.spinOn);
     if (NyxKeyRow("Key", "spin_key", &g_cfg.spinKey, VkName, p)) config::Save();
     NyxSliderFloat("Spin deg/s", &g_cfg.spinSpeed, 0.f, 2000.f, "%.0f");
+    const char* axes[] = { "X", "Y", "Z" };
+    NyxCombo("Axis##spax", &g_cfg.spinAxis, axes, 3);
     ImGui::EndDisabled();
     ImGui::Unindent(12.f);
     NyxToggle("Anti-AFK", &g_cfg.antiAfk, p);
+}
+
+static void DrawExploitsTab(const NyxPalette& p)
+{
+    NyxSection("KILL ALL / MASS TP", &p);
+    NyxToggle("Kill all (tp loop)", &g_cfg.killAllOn, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.killAllOn);
+    const char* kaPos[] = { "Behind", "Above", "Below" };
+    NyxCombo("Position##kapos", &g_cfg.killAllPos, kaPos, 3);
+    NyxSliderFloat("Dist##kad", &g_cfg.killAllDist, 1.f, 20.f, "%.1f st");
+    NyxSliderFloat("Cycle##kacy", &g_cfg.killAllCycle, 0.1f, 10.f, "%.1f s");
+    NyxSliderFloat("Per-player", &g_cfg.killAllDur, 0.1f, 5.f, "%.1f s");
+    NyxToggle("Face target", &g_cfg.killAllLook, p);
+    NyxToggle("Randomize", &g_cfg.killAllRand, p);
+    NyxToggle("Skip team", &g_cfg.killAllSkipTeam, p);
+    NyxToggle("Skip whitelist", &g_cfg.killAllSkipWl, p);
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    NyxToggle("Unfair (loop behind target)", &g_cfg.unfairOn, p);
+    NyxToggle("Mass TP (pull enemies)", &g_cfg.massTpOn, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.massTpOn);
+    if (NyxKeyRow("Key##mtp", "mtp_key", &g_cfg.massTpKey, VkName, p)) config::Save();
+    NyxCombo("Mode##mtpm", &g_cfg.massTpMode, kActModes, 3);
+    NyxSliderFloat("Dist##mtp", &g_cfg.massTpDist, 1.f, 30.f, "%.0f st");
+    NyxSliderFloat("Height##mtp", &g_cfg.massTpHeight, -10.f, 30.f, "%.0f st");
+    NyxSliderFloat("Cooldown##mtp", &g_cfg.massTpCooldown, 0.2f, 5.f, "%.1f s");
+    NyxToggle("Skip team##mtp", &g_cfg.massTpSkipTeam, p);
+    NyxToggle("Skip whitelist##mtp", &g_cfg.massTpSkipWl, p);
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+
+    NyxSection("TELEPORT", &p);
+    NyxToggle("CTRL + Click TP", &g_cfg.clickTpOn, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.clickTpOn);
+    NyxSliderFloat("Max dist##ctp", &g_cfg.clickTpDist, 50.f, 2000.f, "%.0f st");
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    NyxToggle("High TP loop", &g_cfg.highTpOn, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.highTpOn);
+    if (NyxKeyRow("Key##htp", "htp_key", &g_cfg.highTpKey, VkName, p)) config::Save();
+    NyxCombo("Mode##htpm", &g_cfg.highTpMode, kActModes, 3);
+    NyxSliderFloat("Height##htp", &g_cfg.highTpHeight, 10.f, 500.f, "%.0f st");
+    NyxSliderFloat("Rate##htp", &g_cfg.highTpIntensity, 0.5f, 8.f, "%.1f");
+    NyxToggle("Return on release", &g_cfg.highTpReset, p);
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+
+    NyxSection("PHYSICS", &p);
+    NyxToggle("Noclip", &g_cfg.noclipOn, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.noclipOn);
+    if (NyxKeyRow("Key##nc", "nc_key", &g_cfg.noclipKey, VkName, p)) config::Save();
+    NyxCombo("Mode##ncm", &g_cfg.noclipMode, kActModes, 3);
+    NyxSliderFloat("Speed mult##nc", &g_cfg.noclipSpeed, 0.5f, 5.f, "%.1fx");
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    NyxToggle("Infinite jump", &g_cfg.infJumpOn, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.infJumpOn);
+    if (NyxKeyRow("Key##ij", "ij_key", &g_cfg.infJumpKey, VkName, p)) config::Save();
+    NyxCombo("Mode##ijm", &g_cfg.infJumpMode, kActModes, 3);
+    NyxSliderFloat("Height##ij", &g_cfg.infJumpHeight, 20.f, 200.f, "%.0f");
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    NyxToggle("Float", &g_cfg.floatOn, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.floatOn);
+    if (NyxKeyRow("Key##fl", "fl_key", &g_cfg.floatKey, VkName, p)) config::Save();
+    const char* flModes[] = { "Hold", "Toggle" };
+    NyxCombo("Key mode##fl", &g_cfg.floatKeyMode, flModes, 2);
+    const char* flPat[] = { "Hover", "Wave", "Bounce" };
+    NyxCombo("Pattern##fl", &g_cfg.floatPattern, flPat, 3);
+    NyxSliderFloat("Rate##fl", &g_cfg.floatSpeed, 0.5f, 10.f, "%.1f");
+    NyxSliderFloat("Intensity##fl", &g_cfg.floatIntensity, 0.1f, 3.f, "%.1f");
+    NyxSliderFloat("Max speed##fl", &g_cfg.floatMaxSpeed, 16.f, 200.f, "%.0f");
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    NyxToggle("Anti-fling", &g_cfg.antiFlingOn, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.antiFlingOn);
+    const char* afModes[] = { "Clamp velocity", "Restore position" };
+    NyxCombo("Mode##af", &g_cfg.antiFlingMode, afModes, 2);
+    NyxSliderFloat("Threshold##af", &g_cfg.antiFlingVel, 50.f, 500.f, "%.0f");
+    NyxToggle("Zero velocity", &g_cfg.antiFlingResetVel, p);
+    NyxToggle("Stabilize", &g_cfg.antiFlingStab, p);
+    NyxToggle("Reset vel on TP", &g_cfg.antiFlingResetTp, p);
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    NyxToggle("CFrame speed", &g_cfg.cframeSpeedOn, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.cframeSpeedOn);
+    NyxSliderFloat("Studs/s##cf", &g_cfg.cframeSpeed, 0.5f, 20.f, "%.1f");
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    NyxToggle("Auto strafe", &g_cfg.autoStrafeOn, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.autoStrafeOn);
+    NyxSliderFloat("Speed##as", &g_cfg.autoStrafeSpeed, 10.f, 100.f, "%.0f");
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    NyxToggle("Hip height", &g_cfg.hipHeightOn, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.hipHeightOn);
+    NyxSliderFloat("Studs##hh", &g_cfg.hipHeight, 0.f, 20.f, "%.1f");
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    NyxToggle("Anti-aim (rotation jitter)", &g_cfg.antiAimOn, p);
+}
+
+static void DrawCrosshairTab(const NyxPalette& p)
+{
+    NyxSection("CROSSHAIR", &p);
+    NyxToggle("Enabled", &g_cfg.xhOn, p);
+    const char* xhTypes[] = { "Cross", "Dot", "Circle", "Cross + Dot" };
+    NyxCombo("Type##xh", &g_cfg.xhType, xhTypes, 4);
+    NyxSliderFloat("Size##xh", &g_cfg.xhSize, 2.f, 60.f, "%.0f px");
+    NyxSliderFloat("Thickness##xh", &g_cfg.xhThick, 0.5f, 10.f, "%.1f px");
+    NyxSliderFloat("Gap##xh", &g_cfg.xhGap, 0.f, 40.f, "%.0f px");
+    NyxSliderFloat("Rotation##xh", &g_cfg.xhRot, 0.f, 360.f, "%.0f deg");
+    NyxSliderFloat("Opacity##xh", &g_cfg.xhAlpha, 0.1f, 1.f, "%.2f");
+    NyxToggle("Center dot", &g_cfg.xhDot, p);
+
+    NyxSection("COLORS", &p);
+    NyxColorRow("Color##xhc", g_cfg.xhColor);
+    NyxColorRow("Outline##xho", g_cfg.xhOutColor);
+    NyxColorRow("Shadow##xhs", g_cfg.xhShadowColor);
+    NyxSliderFloat("Outline thick##xh", &g_cfg.xhOutThick, 0.f, 5.f, "%.1f px");
+    NyxSliderFloat("Shadow offset##xh", &g_cfg.xhShadow, 0.f, 8.f, "%.1f px");
+    NyxSliderFloat("Shadow alpha##xh", &g_cfg.xhShadowA, 0.f, 1.f, "%.2f");
+    NyxToggle("Gradient", &g_cfg.xhUseGrad, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.xhUseGrad);
+    NyxColorRow("Grad A##xhga", g_cfg.xhGradA);
+    NyxColorRow("Grad B##xhgb", g_cfg.xhGradB);
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+
+    NyxSection("DYNAMIC", &p);
+    NyxToggle("Dynamic gap", &g_cfg.xhDynGap, p);
+    NyxToggle("Dynamic thickness", &g_cfg.xhDynThick, p);
+    NyxToggle("Dynamic color", &g_cfg.xhDynColor, p);
+    NyxToggle("Pulsate", &g_cfg.xhPulse, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.xhPulse);
+    NyxSliderFloat("Pulse speed##xh", &g_cfg.xhPulseSpeed, 0.2f, 5.f, "%.1f");
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    NyxToggle("Spin", &g_cfg.xhSpin, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.xhSpin);
+    NyxSliderFloat("Spin speed##xh", &g_cfg.xhSpinSpeed, 10.f, 720.f, "%.0f deg/s");
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    NyxToggle("Rainbow", &g_cfg.xhRainbow, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.xhRainbow);
+    NyxSliderFloat("Rainbow speed##xh", &g_cfg.xhRainbowSpeed, 0.1f, 10.f, "%.1f");
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+}
+
+static void DrawPlayersTab(const NyxPalette& p)
+{
+    NyxSection("PLAYER LIST", &p);
+    ImGui::TextDisabled("%zu tracked - mark to whitelist (combat skips) or blacklist (priority)", g_players.size());
+    if (g_players.empty())
+    {
+        ImGui::TextDisabled("No players tracked - attach + focus Roblox first");
+        return;
+    }
+    ImGui::BeginChild("##plist", { 0.f, 0.f }, true);
+    for (auto& pb : g_players)
+    {
+        ImGui::PushID((int)(intptr_t)(pb.playerAddr ? pb.playerAddr : pb.headAddr));
+        bool wl = g_whitelist.count(pb.playerAddr) != 0;
+        bool bl = g_blacklist.count(pb.playerAddr) != 0;
+        ImVec4 nameCol = bl ? ImVec4(1.f, 0.35f, 0.35f, 1.f)
+                     : wl ? ImVec4(0.4f, 0.9f, 0.5f, 1.f)
+                     : pb.teammate ? ImVec4(0.5f, 0.8f, 0.6f, 1.f)
+                     : ImVec4(0.95f, 0.95f, 1.f, 1.f);
+        ImGui::PushStyleColor(ImGuiCol_Text, nameCol);
+        ImGui::AlignTextToFramePadding();
+        char label[96];
+        std::snprintf(label, sizeof(label), "%s%s (%.0fm)", pb.name.c_str(),
+                      pb.isNpc ? " [NPC]" : "", pb.dist);
+        ImGui::TextUnformatted(label);
+        ImGui::PopStyleColor();
+        ImGui::SameLine();
+        float avail = ImGui::GetContentRegionAvail().x;
+        const float bw = 42.f, gap = ImGui::GetStyle().ItemSpacing.x;
+        float rowW = bw * 7.f + gap * 6.f;
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - rowW);
+        if (ImGui::SmallButton("TP")) TeleportToPlayer(pb.playerAddr);
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Spec"))
+            g_spectateTarget = (g_spectateTarget == pb.playerAddr) ? 0 : pb.playerAddr;
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Orbit"))
+            g_orbitTarget = (g_orbitTarget == pb.playerAddr) ? 0 : pb.playerAddr;
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Hump"))
+            g_humpTarget = (g_humpTarget == pb.playerAddr) ? 0 : pb.playerAddr;
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Head"))
+            g_headTopTarget = (g_headTopTarget == pb.playerAddr) ? 0 : pb.playerAddr;
+        ImGui::SameLine();
+        if (ImGui::SmallButton(wl ? "WL-" : "WL"))
+        {
+            if (wl) g_whitelist.erase(pb.playerAddr); else g_whitelist.insert(pb.playerAddr);
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton(bl ? "BL-" : "BL"))
+        {
+            if (bl) g_blacklist.erase(pb.playerAddr); else g_blacklist.insert(pb.playerAddr);
+        }
+        ImGui::PopID();
+    }
+    ImGui::EndChild();
+    NyxSliderFloat("Orbit speed", &g_cfg.orbitSpeed, 0.5f, 20.f, "%.1f");
+}
+
+// explorer state - lazy instance tree inside the game tab
+static std::map<uintptr_t, std::vector<Instance>> g_exKids;
+static std::unordered_set<uintptr_t> g_exExpanded;
+static uintptr_t g_exSel = 0;
+
+static void ExplorerNode(Instance in, int depth, const NyxPalette& p)
+{
+    auto it = g_exKids.find(in.addr);
+    bool fetched = it != g_exKids.end();
+    bool expanded = g_exExpanded.count(in.addr) != 0;
+    bool hasKids = fetched && !it->second.empty();
+
+    ImGui::PushID((int)(intptr_t)in.addr);
+    if (depth) ImGui::Indent(depth * 14.f);
+    if (fetched && !hasKids)
+    {
+        // leaf node: keep the text column aligned without a button
+        ImGui::Dummy({ ImGui::GetFrameHeight(), ImGui::GetFrameHeight() });
+    }
+    else if (expanded)
+    {
+        if (ImGui::SmallButton("-")) g_exExpanded.erase(in.addr);
+    }
+    else
+    {
+        if (ImGui::SmallButton("+"))
+        {
+            if (!fetched)
+            {
+                g_exKids[in.addr] = in.GetChildren();
+                it = g_exKids.find(in.addr);
+                hasKids = !it->second.empty();
+            }
+            if (hasKids) g_exExpanded.insert(in.addr);
+        }
+    }
+    ImGui::SameLine();
+    std::string nm = in.GetName();
+    if (nm.empty()) nm = "?";
+    char lbl[160];
+    std::snprintf(lbl, sizeof(lbl), "%s  (%s)", nm.c_str(), in.GetClassName().c_str());
+    if (ImGui::Selectable(lbl, g_exSel == in.addr))
+        g_exSel = in.addr;
+    if (depth) ImGui::Unindent(depth * 14.f);
+
+    if (expanded && it != g_exKids.end())
+    {
+        // copy: the map can grow inside recursion (children fetched lazily)
+        std::vector<Instance> kids = it->second;
+        for (auto& c : kids) ExplorerNode(c, depth + 1, p);
+    }
+    ImGui::PopID();
+}
+
+static void DrawGameTab(const NyxPalette& p)
+{
+    NyxSection("DISPLAY", &p);
+    NyxToggle("Coordinates HUD", &g_cfg.coordsHud, p);
+    NyxToggle("Custom FOV", &g_cfg.customFov, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.customFov);
+    NyxSliderFloat("FOV##cam", &g_cfg.fovValue, 30.f, 120.f, "%.0f");
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    NyxToggle("VSync", &g_cfg.vsync, p);
+    NyxToggle("Custom watermark color", &g_cfg.watermarkUseCustom, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.watermarkUseCustom);
+    ImGui::ColorEdit3("##wmcol", g_cfg.watermarkColor,
+        ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel);
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+
+    NyxSection("GAME DETECTION", &p);
+    NyxToggle("Detect game", &g_cfg.gameDetect, p);
+    NyxToggle("Auto-load config per game", &g_cfg.gameAutoLoad, p);
+    NyxToggle("Notifications", &g_cfg.gameNotify, p);
+    ImGui::TextDisabled("placeId: %llu   bedwars: %s",
+        (unsigned long long)g_lastPlaceId,
+        g_isBedWars == 1 ? "yes" : (g_isBedWars == 0 ? "no" : "unknown"));
+    {
+        bool fav = g_lastPlaceId &&
+            std::find(g_cfg.gameFavs.begin(), g_cfg.gameFavs.end(), g_lastPlaceId) != g_cfg.gameFavs.end();
+        float avail = ImGui::GetContentRegionAvail().x;
+        float half = (avail - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        if (NyxButton(fav ? "Unfavorite place" : "Favorite place", { half, 26.f }))
+        {
+            if (g_lastPlaceId)
+            {
+                if (fav) g_cfg.gameFavs.erase(
+                    std::find(g_cfg.gameFavs.begin(), g_cfg.gameFavs.end(), g_lastPlaceId));
+                else g_cfg.gameFavs.push_back(g_lastPlaceId);
+                config::Save();
+            }
+        }
+        ImGui::SameLine();
+        if (NyxButton("Save config for this place", { half, 26.f }))
+        {
+            if (g_lastPlaceId)
+            {
+                char pth[MAX_PATH];
+                std::snprintf(pth, sizeof(pth), "config\\%llu.cfg", (unsigned long long)g_lastPlaceId);
+                if (config::Save(pth)) Notify("saved config for this place");
+            }
+        }
+        if (!g_cfg.gameFavs.empty())
+        {
+            ImGui::TextDisabled("favorites:");
+            for (auto id : g_cfg.gameFavs)
+                ImGui::TextDisabled("  %llu%s", (unsigned long long)id,
+                    id == g_lastPlaceId ? "  (current)" : "");
+        }
+    }
+
+    NyxSection("ANTI-CHEAT", &p);
+    if (NyxButton("Analyze anti-cheat", { 0.f, 26.f }))
+    {
+        // heuristic scan of workspace + datamodel roots for known
+        // anti-cheat module names (adonis, hd admin ac, kronos etc.)
+        static const char* acNames[] = {
+            "anticheat", "anti-cheat", "adonis", "kronos", "sentinel",
+            "vanguard", "ac_", "_ac", "guard", "watchdog"
+        };
+        int hits = 0;
+        std::string found;
+        auto& w = sdk::Get();
+        uintptr_t roots[2] = { w.workspace, w.dataModel };
+        for (uintptr_t r : roots)
+        {
+            if (!r) continue;
+            for (auto& c : Instance(r).GetChildren())
+            {
+                std::string cn = c.GetName();
+                for (auto& ch : cn) ch = (char)tolower((unsigned char)ch);
+                for (auto* n : acNames)
+                    if (cn.find(n) != std::string::npos)
+                    { hits++; found = c.GetName(); break; }
+            }
+        }
+        if (hits) Notify(std::string("anti-cheat likely present: ") + found);
+        else Notify("no known anti-cheat modules found");
+    }
+
+    NyxSection("EXPLORER", &p);
+    {
+        float avail = ImGui::GetContentRegionAvail().x;
+        float half = (avail - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        if (NyxButton("Refresh tree", { half, 24.f }))
+        {
+            g_exKids.clear(); g_exExpanded.clear(); g_exSel = 0;
+        }
+        ImGui::SameLine();
+        ImGui::BeginDisabled(!g_exSel);
+        if (NyxButton("Teleport to selected", { half, 24.f }))
+        {
+            uintptr_t part = ResolveObjPart(g_exSel);
+            if (part)
+            {
+                Vec3 pos = Instance::PartPosition(part);
+                pos.y += g_cfg.tpHeight;
+                if (g_cfg.tpFace)
+                {
+                    Vec3 lp = CachedLocalPos();
+                    Rot9 rot = RotFaceDir({ pos.x - lp.x, 0.f, pos.z - lp.z });
+                    WriteLocalTransform(pos, &rot);
+                }
+                else WriteLocalTransform(pos);
+            }
+        }
+        ImGui::EndDisabled();
+        NyxSliderFloat("TP height", &g_cfg.tpHeight, 0.f, 50.f, "%.0f st");
+        NyxToggle("Face destination", &g_cfg.tpFace, p);
+        auto& w = sdk::Get();
+        if (w.dataModel)
+        {
+            ImGui::BeginChild("##expl", { 0.f, 170.f }, true);
+            for (auto& svc : Instance(w.dataModel).GetChildren())
+                ExplorerNode(svc, 0, p);
+            ImGui::EndChild();
+        }
+    }
+
+    NyxSection("DANGER", &p);
+    {
+        static bool s_armedKill = false;
+        if (NyxButton(s_armedKill ? "Click again to kill Roblox" : "Kill Roblox",
+                      { 0.f, 26.f }, true, &p))
+        {
+            if (!s_armedKill) s_armedKill = true;
+            else
+            {
+                s_armedKill = false;
+                if (g_mem.pid)
+                {
+                    HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, g_mem.pid);
+                    if (h)
+                    {
+                        TerminateProcess(h, 0);
+                        CloseHandle(h);
+                        Notify("roblox terminated");
+                    }
+                }
+            }
+        }
+    }
 }
 
 static void DrawKeybindsTab(const NyxPalette& p)
@@ -2551,6 +4364,13 @@ static void DrawKeybindsTab(const NyxPalette& p)
     if (NyxKeyRow("Fly", "binds_fly", &g_cfg.flyKey, VkName, p)) config::Save();
     if (NyxKeyRow("Spin", "binds_spin", &g_cfg.spinKey, VkName, p)) config::Save();
 
+    NyxSection("EXPLOIT BINDS", &p);
+    if (NyxKeyRow("Noclip", "binds_nc", &g_cfg.noclipKey, VkName, p)) config::Save();
+    if (NyxKeyRow("Inf jump", "binds_ij", &g_cfg.infJumpKey, VkName, p)) config::Save();
+    if (NyxKeyRow("Float", "binds_fl", &g_cfg.floatKey, VkName, p)) config::Save();
+    if (NyxKeyRow("High TP", "binds_htp", &g_cfg.highTpKey, VkName, p)) config::Save();
+    if (NyxKeyRow("Mass TP", "binds_mtp", &g_cfg.massTpKey, VkName, p)) config::Save();
+
     NyxSection("MENU", &p);
     if (NyxKeyRow("Menu key", "binds_menu", &g_cfg.menuKey, VkName, p)) config::Save();
     ImGui::TextDisabled("INSERT always toggles the menu too");
@@ -2561,11 +4381,14 @@ static void DrawKeybindsTab(const NyxPalette& p)
         { "Aimbot", g_cfg.aimbotKey }, { "Killaura", g_cfg.killauraKey },
         { "Hitbox", g_cfg.hitboxKey }, { "Fly", g_cfg.flyKey },
         { "Spin", g_cfg.spinKey }, { "Menu", g_cfg.menuKey },
+        { "Noclip", g_cfg.noclipKey }, { "InfJump", g_cfg.infJumpKey },
+        { "Float", g_cfg.floatKey }, { "HighTP", g_cfg.highTpKey },
+        { "MassTP", g_cfg.massTpKey },
     };
-    for (int i = 0; i < 6; ++i)
+    for (int i = 0; i < 11; ++i)
     {
         if (binds[i].vk == 0) continue;
-        for (int j = i + 1; j < 6; ++j)
+        for (int j = i + 1; j < 11; ++j)
         {
             if (binds[j].vk == binds[i].vk)
             {
@@ -2712,6 +4535,27 @@ static void DrawConfigTab(const NyxPalette& p)
             bool ok = config::Load(pth);
             setMsg(ok ? "Loaded named config" : "Named config not found - settings kept", !ok);
         }
+    }
+    {
+        // auto-load: the named config loads automatically at boot
+        float avail = ImGui::GetContentRegionAvail().x;
+        float half = (avail - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        if (NyxButton("Set as auto-load", { half, 28.f }))
+        {
+            char clean[32]; sanitize(cfgName, clean, sizeof(clean));
+            g_cfg.autoload = clean;
+            config::Save();
+            setMsg("Auto-load set", false);
+        }
+        ImGui::SameLine();
+        if (NyxButton("Clear auto-load", { half, 28.f }))
+        {
+            g_cfg.autoload.clear();
+            config::Save();
+            setMsg("Auto-load cleared", false);
+        }
+        if (!g_cfg.autoload.empty())
+            ImGui::TextDisabled("auto-load: %s", g_cfg.autoload.c_str());
     }
 
     NyxSection("EXISTING CONFIGS", &p);
@@ -2921,7 +4765,9 @@ static void DrawMenu(const NyxPalette& p)
 
     // ── sidebar ──
     static int s_tab = 0;
-    static const char* kTabs[] = { "Aimbot", "Visuals", "Hitbox", "Movement", "Keybinds", "Config" };
+    static const char* kTabs[] = { "Aimbot", "Exploits", "Visuals", "Crosshair", "Hitbox",
+                                   "Movement", "Players", "Game", "Keybinds", "Config" };
+    constexpr int kNumTabs = 10;
     ImGui::SetCursorScreenPos({ wp.x, wp.y + titleH });
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { 12.f, 12.f });
     ImGui::PushStyleColor(ImGuiCol_ChildBg, p.sidebar);
@@ -2934,8 +4780,8 @@ static void DrawMenu(const NyxPalette& p)
     ImGui::Dummy({ 0.f, 6.f });
 
     float tabW = std::max(80.f, ImGui::GetContentRegionAvail().x);
-    float tabH = std::max(34.f, lh + 18.f);
-    for (int i = 0; i < 6; ++i)
+    float tabH = std::max(30.f, lh + 14.f);
+    for (int i = 0; i < kNumTabs; ++i)
     {
         bool sel = (s_tab == i);
         if (ImGui::Selectable(kTabs[i], sel, 0, { tabW, tabH }))
@@ -2994,11 +4840,15 @@ static void DrawMenu(const NyxPalette& p)
         }
     };
     runTab(0, "AIMBOT", DrawAimbotTab);
-    runTab(1, "VISUALS", DrawVisualsTab);
-    runTab(2, "HITBOX", DrawHitboxTab);
-    runTab(3, "MOVEMENT", DrawMovementTab);
-    runTab(4, "KEYBINDS", DrawKeybindsTab);
-    runTab(5, "CONFIG", DrawConfigTab);
+    runTab(1, "EXPLOITS", DrawExploitsTab);
+    runTab(2, "VISUALS", DrawVisualsTab);
+    runTab(3, "CROSSHAIR", DrawCrosshairTab);
+    runTab(4, "HITBOX", DrawHitboxTab);
+    runTab(5, "MOVEMENT", DrawMovementTab);
+    runTab(6, "PLAYERS", DrawPlayersTab);
+    runTab(7, "GAME", DrawGameTab);
+    runTab(8, "KEYBINDS", DrawKeybindsTab);
+    runTab(9, "CONFIG", DrawConfigTab);
     ImGui::EndChild();
     ImGui::PopStyleVar(); // content WindowPadding
 
@@ -3113,6 +4963,13 @@ void Overlay::SetClickThrough(bool clickThrough)
 void Overlay::Run()
 {
     Log("[nyx] === v%s starting ===", NYX_VERSION);
+    // boot auto-load: the config named in the settings tab loads once
+    if (!g_cfg.autoload.empty())
+    {
+        char pth[MAX_PATH];
+        std::snprintf(pth, sizeof(pth), "config\\%s.cfg", g_cfg.autoload.c_str());
+        if (config::Load(pth)) Log("[nyx] auto-loaded config '%s'", g_cfg.autoload.c_str());
+    }
     MSG msg;
     while (g_running)
     {
@@ -3196,6 +5053,30 @@ void Overlay::Run()
             static DWORD lastResolve = 0;
             if (GetTickCount() - lastResolve > 1500) { lastResolve = GetTickCount(); sdk::Resolve(); }
 
+            // game detection: IsBedWars() refreshes g_lastPlaceId; a
+            // change fires a notification and (optionally) auto-loads
+            // the matching config\<placeid>.cfg
+            if (g_cfg.gameDetect && sdk::Get().dataModel)
+            {
+                static uint64_t s_seenPlace = 0;
+                IsBedWars(); // refreshes the cached place id
+                uint64_t pid = g_lastPlaceId;
+                if (pid && pid != s_seenPlace)
+                {
+                    s_seenPlace = pid;
+                    char b[96];
+                    std::snprintf(b, sizeof(b), "joined place %llu", (unsigned long long)pid);
+                    Notify(b);
+                    if (g_cfg.gameAutoLoad)
+                    {
+                        char pth[MAX_PATH];
+                        std::snprintf(pth, sizeof(pth), "config\\%llu.cfg",
+                                      (unsigned long long)pid);
+                        if (config::Load(pth)) Notify("auto-loaded place config");
+                    }
+                }
+            }
+
             static DWORD lastCollect = 0;
             if (focused && GetTickCount() - lastCollect > 16)
             {
@@ -3269,6 +5150,9 @@ void Overlay::Run()
             RunMovement();
             RunAntiAfk();
             RunAntiVoid();
+            RunExploits();
+            RunPlayerActions();
+            RunGameFeatures();
         }
 
         // theme / scale hot-reload
@@ -3298,11 +5182,29 @@ void Overlay::Run()
         ImGui::NewFrame();
 
         ImDrawList* bg = ImGui::GetBackgroundDrawList();
-        if (g_mem.IsAttached() && focused) { DrawEsp(bg); DrawObjEsp(bg); DrawHitboxEsp(bg); DrawSkeletonEsp(bg); }
+        if (g_mem.IsAttached() && focused)
+        {
+            DrawEsp(bg); DrawObjEsp(bg); DrawHitboxEsp(bg); DrawSkeletonEsp(bg);
+            DrawValexEsp(bg); DrawLocalEsp(bg); DrawRadar(bg);
+        }
 
         if (g_cfg.hudEnabled)
         {
             NyxPalette pal = CurrentPalette();
+            DrawCrosshair(bg);
+            // coords readout - bottom-left world position of our root
+            if (g_cfg.coordsHud && g_mem.IsAttached() && focused)
+            {
+                Vec3 lp = CachedLocalPos();
+                char cbuf[96];
+                std::snprintf(cbuf, sizeof(cbuf), "X %.1f   Y %.1f   Z %.1f", lp.x, lp.y, lp.z);
+                ImVec2 ts = ImGui::CalcTextSize(cbuf);
+                float x = 12.f, y = (float)g_height - ts.y - 12.f;
+                bg->AddRectFilled({ x - 6.f, y - 3.f }, { x + ts.x + 6.f, y + ts.y + 3.f },
+                    IM_COL32(10, 10, 14, 150), 5.f);
+                bg->AddText({ x, y }, IM_COL32(200, 200, 215, 255), cbuf);
+            }
+            DrawNotifications(bg);
             DrawWatermark(pal);
             DrawKeybindList(pal);
             if (g_cfg.aimbotEnabled && g_cfg.aimbotDrawFov && g_cfg.aimbotUseFov)
@@ -3328,7 +5230,7 @@ void Overlay::Run()
         ctx->OMSetRenderTargets(1, &rtv, nullptr);
         ctx->ClearRenderTargetView(rtv, clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        swapChain->Present(0, 0);
+        swapChain->Present(g_cfg.vsync ? 1 : 0, 0);
         Sleep(1);
 
         if (!focused && !g_cfg.menuVisible && !g_mem.IsAttached()) Sleep(8);
