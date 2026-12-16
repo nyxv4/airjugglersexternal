@@ -1,5 +1,15 @@
 # NYX External — Patch Notes
 
+## v58 — Fix: exe wouldn't open (update loop + menu gate)
+
+- **Updater loop:** `NYX_VERSION` in settings.h was never bumped past 56, so
+  remote VERSION=57 always looked "newer" — every launch downloaded the same
+  exe, swapped it, relaunched, and re-updated forever. Overlay never started.
+  Now 58.
+- **Menu gate:** Right Shift/INSERT only worked while Roblox was focused —
+  with no game running the menu could never open. Now toggles anywhere when
+  not attached; focus gate applies only in-game.
+
 ## v57 — CatVape + MINEXE feature parity pack
 - **Killaura (CatVape algorithm + MINEXE options):** swing-range detection → nearest-first sort → max-angle facing cone → wall check → max-targets cap; CPS two-slider (min/max); new options — target mode (Distance/Health), air hit chance, swing mode (Normal/Swing only/No swing), require left mouse, face target, limit to items (sword-only), target NPCs.
 - **CV movement suite:** Velocity (H%/V%/chance/targeting), Speed (CFrame move, damage boost, wall check, auto/always jump), Fly (oscillating-mass trick + TP-down + wall check + vertical), High Jump (Velocity/CFrame/Instant + auto-disable), Long Jump (Velocity/CFrame + auto-disable), AutoClicker (LMB CPS + RMB block-placing CPS), anti-void Velocity rescue mode.

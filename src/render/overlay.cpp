@@ -6322,8 +6322,11 @@ void Overlay::Run()
         bool justRebound = g_nyxJustRebound;
         g_nyxJustRebound = false;
         static bool prevMenuKey = false, prevIns = false;
-        bool menuKey = focused && key_down(g_cfg.menuKey);
-        bool insKey = focused && key_down(VK_INSERT);
+        // menu toggle needs focus only while attached - with no Roblox the
+        // menu opens anywhere so settings can be configured before launching
+        bool menuFocus = focused || !g_mem.IsAttached();
+        bool menuKey = menuFocus && key_down(g_cfg.menuKey);
+        bool insKey = menuFocus && key_down(VK_INSERT);
         if (!justRebound && ((menuKey && !prevMenuKey) || (insKey && !prevIns)))
         {
             g_cfg.menuVisible = !g_cfg.menuVisible;
