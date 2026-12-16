@@ -133,6 +133,14 @@ static void mouse_click()
     SendInput(2, in, sizeof(in[0]));
 }
 
+static void mouse_rclick()
+{
+    INPUT in[2]{};
+    in[0].type = INPUT_MOUSE; in[0].mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
+    in[1].type = INPUT_MOUSE; in[1].mi.dwFlags = MOUSEEVENTF_RIGHTUP;
+    SendInput(2, in, sizeof(in[0]));
+}
+
 // subpixel accumulation - fractional pixels carry over between frames
 // instead of truncating into a permanent aim deadzone
 static float g_aimAccX = 0.f, g_aimAccY = 0.f;
@@ -329,6 +337,10 @@ struct PlayerBox
     bool invisible = false;       // head transparency > .9 - esp extras skip, aimbot filters
     bool forcefield = false;      // ForceField child on the character
     std::string tool;             // held Tool name (tool esp)
+    // minexe intel fields (populated by the per-player attr/child scan)
+    std::string affects;          // 'StatusEffect_*' attrs -> ' + ' separated tags
+    std::string recall;           // recall-channel attr value (seconds if numeric)
+    std::string armor;            // armor-related attr value / accessory names
 };
 
 static std::vector<PlayerBox> g_players;
@@ -366,6 +378,8 @@ struct CachedPlayer
     // with the character scan
     bool forcefield = false;
     std::string tool;
+    // minexe intel: status affects, recall channel, armor names
+    std::string affects, recall, armor;
 };
 static std::unordered_map<uintptr_t, CachedPlayer> g_cache;
 
@@ -388,6 +402,7 @@ static void RefreshPlayer(CachedPlayer& cp, const Instance& p)
     cp.name = p.GetName();
     cp.forcefield = false;
     cp.tool.clear();
+    cp.armor.clear();
     cp.refreshAt = GetTickCount() + 500;
 
     Instance ch(cp.character);
@@ -429,6 +444,19 @@ static void RefreshPlayer(CachedPlayer& cp, const Instance& p)
         if (!cp.humanoid && cls == "Humanoid") cp.humanoid = c.addr;
         if (cls == "ForceField") cp.forcefield = true;
         if (cls == "Tool") cp.tool = c.GetName();
+        if (cls == "Accessory" || cls == "Hat")
+        {
+            std::string la = ToLower(cn);
+            if (la.find("armor") != std::string::npos ||
+                la.find("helmet") != std::string::npos ||
+                la.find("chestplate") != std::string::npos ||
+                la.find("boots") != std::string::npos ||
+                la.find("gauntlet") != std::string::npos)
+            {
+                if (!cp.armor.empty()) cp.armor += " / ";
+                cp.armor += cn;
+            }
+        }
         if (IsPartClass(cls))
         {
             uintptr_t prim = g_mem.ReadPtr(c.addr + OFF("BasePart", "Primitive"));
@@ -455,6 +483,8 @@ static void RefreshPlayer(CachedPlayer& cp, const Instance& p)
         {
             cp.attrChar = cp.character;
             cp.attrScanAt = now + 4000;
+            cp.affects.clear();
+            cp.recall.clear();
             std::string dump;
             auto scanAttrs = [&](const Instance& inst, const char* tag) {
                 for (auto& [k, v] : inst.GetAttributes(false))
@@ -478,6 +508,19 @@ static void RefreshPlayer(CachedPlayer& cp, const Instance& p)
                             cp.kitAttr = true;
                         }
                     }
+                    // minexe intel: 'StatusEffect_*' -> readable tags,
+                    // 'recall*' -> channel seconds, 'armor*' -> armor tier
+                    if (lk.find("statuseffect") != std::string::npos)
+                    {
+                        std::string t = k;
+                        if (auto u = t.find('_'); u != std::string::npos) t = t.substr(u + 1);
+                        for (auto& ch : t) if (ch == '_') ch = ' ';
+                        if (!cp.affects.empty()) cp.affects += " + ";
+                        cp.affects += t;
+                    }
+                    if (lk.find("recall") != std::string::npos) cp.recall = v;
+                    if (lk.find("armor") != std::string::npos && v != "0" && v != "none" &&
+                        cp.armor.empty()) cp.armor = v;
                     if (dump.size() < 300) { dump += tag; dump += ":"; dump += k; dump += "="; dump += v; dump += " "; }
                 }
             };
@@ -606,7 +649,8 @@ static uintptr_t LocalHumanoid()
     return g_moveHum;
 }
 
-static bool LocalToolIsBow()
+// lowercase name of the held Tool, cached ~500ms (empty when hands are out)
+static const std::string& LocalToolName()
 {
     static std::string tool;
     static DWORD toolAt = 0;
@@ -624,10 +668,32 @@ static bool LocalToolIsBow()
                     if (c.GetClassName() == "Tool") { tool = ToLower(c.GetName()); break; }
         }
     }
+    return tool;
+}
+
+static bool LocalToolIsBow()
+{
+    const std::string& tool = LocalToolName();
     return tool.find("bow") != std::string::npos ||
            tool.find("crossbow") != std::string::npos ||
            tool.find("slingshot") != std::string::npos ||
            tool.find("musket") != std::string::npos;
+}
+
+// minexe 'Limit to items': the held item must have sword stats. Externally
+// that's name-matching the bedwars melee tools.
+static bool LocalToolIsSword()
+{
+    const std::string& tool = LocalToolName();
+    if (tool.empty()) return false;
+    return tool.find("sword") != std::string::npos ||
+           tool.find("dagger") != std::string::npos ||
+           tool.find("scythe") != std::string::npos ||
+           tool.find("blade") != std::string::npos ||
+           tool.find("katana") != std::string::npos ||
+           tool.find("axe") != std::string::npos ||
+           tool.find("hammer") != std::string::npos ||
+           tool.find("mace") != std::string::npos;
 }
 
 // ------------------------------------------------------------ team logic --
@@ -774,7 +840,9 @@ static void CollectPlayers()
                        bool teammate, bool isNpc, const std::string& kit, ImU32 kitCol, bool kitAttr,
                        const std::vector<uintptr_t>& hitPrims, const std::vector<uintptr_t>& espPrims,
                        const uintptr_t* skel, uintptr_t playerAddr, uintptr_t upperAddr,
-                       bool forcefield, const std::string& tool) {
+                       bool forcefield, const std::string& tool,
+                       const std::string& affects, const std::string& recall,
+                       const std::string& armor) {
         if (!head || !hrp) return;
         // skip only when BOTH anchors are invisible (dead/respawn ghosts) -
         // v52 skipped on head transparency alone, which hid live players
@@ -817,6 +885,9 @@ static void CollectPlayers()
         pb.invisible = headTr > 0.9f;
         pb.forcefield = forcefield;
         pb.tool = tool;
+        pb.affects = affects;
+        pb.recall = recall;
+        pb.armor = armor;
         if (upperAddr && upperAddr != hrp &&
             (g_cfg.aimbotPart == 1 || g_cfg.aimbotPart == 3 || g_cfg.espChest3d))
             pb.upperWorld = Instance::PartPosition(upperAddr);
@@ -887,13 +958,13 @@ static void CollectPlayers()
         pushBox(cp.name, cp.head, cp.hrp, cp.humanoid, teammate, false,
                 cp.kit, cp.kitCol, cp.kitAttr, cp.hitPrims, cp.espPrims, cp.skel,
                 p.addr, cp.skel[SK_UPPERT] ? cp.skel[SK_UPPERT] : cp.hrp,
-                cp.forcefield, cp.tool);
+                cp.forcefield, cp.tool, cp.affects, cp.recall, cp.armor);
     }
 
     if (now >= g_npcScanAt) { g_npcScanAt = now + 3000; ScanNpcs(); }
     for (auto& n : g_npcs)
         pushBox(n.name, n.head, n.hrp, n.humanoid, false, true, "", 0, false,
-                n.hitPrims, n.espPrims, nullptr, 0, n.hrp, false, "");
+                n.hitPrims, n.espPrims, nullptr, 0, n.hrp, false, "", "", "", "");
 
     for (auto it = g_cache.begin(); it != g_cache.end();)
         it = alive.count(it->first) ? std::next(it) : g_cache.erase(it);
@@ -1346,11 +1417,32 @@ static const ObjEspDef kObjEsp[] = {
     { "carrot", "CARROT", IM_COL32(240, 140, 40, 255) },
     { "melon", "MELON", IM_COL32(120, 220, 80, 255) },
     { "pumpkin", "PUMPKIN", IM_COL32(240, 140, 30, 255) },
+    // minexe world ESP icons
+    { "satellite", "SATELLITE", IM_COL32(140, 200, 255, 255) },
+    { "wren", "WREN COIN", IM_COL32(230, 200, 120, 255) },
+    { "chicken", "CHICKEN", IM_COL32(255, 220, 160, 255) },
+    { "taliyah_egg", "CHICKEN EGG", IM_COL32(255, 220, 160, 255) },
+    { "iron_ore", "IRON ORE", IM_COL32(200, 200, 200, 255) },
+    { "coal_ore", "COAL ORE", IM_COL32(110, 110, 110, 255) },
+    { "gold_ore", "GOLD ORE", IM_COL32(240, 200, 90, 255) },
+    { "diamond_ore", "DIAMOND ORE", IM_COL32(85, 200, 255, 255) },
+    { "emerald_ore", "EMERALD ORE", IM_COL32(0, 255, 100, 255) },
+    { "obsidian_ore", "OBSIDIAN", IM_COL32(120, 90, 180, 255) },
+    { "resource_drill", "DRILL", IM_COL32(255, 160, 80, 255) },
 };
 
 struct ObjEspEntry { uintptr_t part = 0; char label[32] = {}; ImU32 col = 0; };
 static std::vector<ObjEspEntry> g_objEsp;
 static std::vector<ObjEspEntry> g_itemDrops;
+// minexe intel: beds + defense blocks + gen countdowns
+struct BedSpot { uintptr_t part = 0; Vec3 pos{}; };
+static std::vector<BedSpot> g_beds;
+static std::unordered_map<uintptr_t, std::vector<uintptr_t>> g_bedDef;
+static std::unordered_map<uintptr_t, float> g_genEta;
+static std::unordered_map<uintptr_t, DWORD> g_genLastToast;
+static uintptr_t g_myBed = 0;
+static uintptr_t g_alarmChar = 0;
+static DWORD g_alarmAt = 0;
 
 static uintptr_t ResolveObjPart(uintptr_t inst, int depth = 0)
 {
@@ -1375,6 +1467,9 @@ static uintptr_t ResolveObjPart(uintptr_t inst, int depth = 0)
 static void ScanObjectEsp()
 {
     g_objEsp.clear();
+    g_beds.clear();
+    g_bedDef.clear();
+    g_genEta.clear();
     auto& w = sdk::Get();
     if (!w.workspace) return;
 
@@ -1403,11 +1498,58 @@ static void ScanObjectEsp()
                     {
                         ObjEspEntry e{ part, "", d.col };
                         snprintf(e.label, sizeof(e.label), "%s", d.label);
+                        // catvape: generators carry their upgrade level in
+                        // the GeneratorLevel attribute - show it (T1/T2/T3).
+                        // minexe cycler: any countdown-ish attr feeds the
+                        // 'notify before drop' toaster
+                        if (strstr(d.label, "GEN") || strstr(d.label, "ORE"))
+                            for (auto& [k, v] : in.GetAttributes(false))
+                            {
+                                if (k == "GeneratorLevel")
+                                    try { snprintf(e.label, sizeof(e.label), "%s T%d",
+                                            d.label, std::stoi(v)); } catch (...) {}
+                                std::string lk = ToLower(k);
+                                if (lk.find("time") != std::string::npos ||
+                                    lk.find("remain") != std::string::npos ||
+                                    lk.find("countdown") != std::string::npos ||
+                                    lk.find("next") != std::string::npos)
+                                    try { g_genEta[part] = std::stof(v); } catch (...) {}
+                            }
                         g_objEsp.push_back(e);
                     }
                     matched = true;
                     break;
                 }
+            }
+            // catvape BedESP: beds are models containing a 'Blanket' part
+            if (!matched && g_cfg.cvBedEsp && cls == "Model" && seenModels.insert(f.inst).second)
+            {
+                for (auto& c : in.GetChildren())
+                {
+                    if (ToLower(c.GetName()) != "blanket") continue;
+                    if (!IsPartClass(c.GetClassName())) continue;
+                    if (seenParts.insert(c.addr).second)
+                    {
+                        ObjEspEntry e{ c.addr, "BED", IM_COL32(255, 90, 90, 255) };
+                        g_objEsp.push_back(e);
+                        g_beds.push_back({ c.addr, Instance::PartPosition(c.addr) });
+                    }
+                    matched = true;
+                    break;
+                }
+            }
+            // catvape StorageESP: chest models
+            if (!matched && g_cfg.cvStorageEsp && cls == "Model" &&
+                ln.find("chest") != std::string::npos &&
+                ln.find("chestplate") == std::string::npos)
+            {
+                uintptr_t part = ResolveObjPart(f.inst);
+                if (part && seenParts.insert(part).second)
+                {
+                    ObjEspEntry e{ part, "CHEST", IM_COL32(220, 180, 80, 255) };
+                    g_objEsp.push_back(e);
+                }
+                matched = true;
             }
         }
 
@@ -1440,6 +1582,49 @@ static void ScanObjectEsp()
         if (f.depth < 7)
             for (auto& c : in.GetChildren()) stack.push_back({ c.addr, f.depth + 1 });
     }
+
+    // minexe Bed Defense: count the small blocks placed within 16 studs of
+    // each bed (the bed's own parts + generators are filtered out)
+    if (g_cfg.mxBedDefense && !g_beds.empty())
+    {
+        std::unordered_set<uintptr_t> bedParts;
+        for (auto& b : g_beds) bedParts.insert(b.part);
+        std::vector<Frame> st2{ { w.workspace, 0 } };
+        int budget2 = 9000;
+        while (!st2.empty() && budget2-- > 0)
+        {
+            Frame f = st2.back(); st2.pop_back();
+            Instance in(f.inst);
+            if (IsPartClass(in.GetClassName()) && !bedParts.count(f.inst))
+            {
+                std::string ln = ToLower(in.GetName());
+                if (ln.find("blanket") == std::string::npos &&
+                    ln.find("mattress") == std::string::npos &&
+                    ln.find("pillow") == std::string::npos &&
+                    ln.find("generator") == std::string::npos &&
+                    ln.find("bed") == std::string::npos)
+                {
+                    Vec3 sz = Instance::PartSize(f.inst);
+                    if (sz.x <= 8.f && sz.y <= 8.f && sz.z <= 8.f && sz.x > 0.1f)
+                    {
+                        Vec3 p = Instance::PartPosition(f.inst);
+                        for (auto& b : g_beds)
+                        {
+                            float dx = p.x - b.pos.x, dy = p.y - b.pos.y, dz = p.z - b.pos.z;
+                            if (dx * dx + dy * dy + dz * dz < 256.f &&
+                                g_bedDef[b.part].size() < 24)
+                            {
+                                g_bedDef[b.part].push_back(f.inst);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if (f.depth < 7)
+                for (auto& c : in.GetChildren()) st2.push_back({ c.addr, f.depth + 1 });
+        }
+    }
 }
 
 static void ScanItemDrops()
@@ -1471,6 +1656,16 @@ static void ScanItemDrops()
         ObjEspEntry e{ part, "", col };
         snprintf(e.label, sizeof(e.label), "%s", cn.c_str());
         for (auto& ch : e.label) ch = (char)toupper((unsigned char)ch);
+        // catvape ItemESP appends the stack count from the Amount attribute
+        if (g_cfg.cvItemAmount)
+            for (auto& [k, v] : c.GetAttributes(false))
+                if (k == "Amount")
+                {
+                    try { char tail[16]; snprintf(tail, sizeof(tail), " X%d", std::stoi(v));
+                          strncat(e.label, tail, sizeof(e.label) - strlen(e.label) - 1); }
+                    catch (...) {}
+                    break;
+                }
         g_itemDrops.push_back(e);
     }
 }
@@ -1488,11 +1683,13 @@ static void DrawObjEntries(ImDrawList* dl, const std::vector<ObjEspEntry>& list)
         if (dist > g_cfg.objEspDist || dist < 1.f) continue;
         Vec2 s;
         if (!sdk::WorldToScreen(pos, s) || s.x < 0.f) continue;
-        dl->AddQuad({ s.x, s.y - 6.f }, { s.x + 6.f, s.y }, { s.x, s.y + 6.f }, { s.x - 6.f, s.y }, e.col, 1.5f);
+        // minexe bed esp: 'green = yours, red = enemy'
+        ImU32 col = (e.part && e.part == g_myBed) ? IM_COL32(90, 255, 110, 255) : e.col;
+        dl->AddQuad({ s.x, s.y - 6.f }, { s.x + 6.f, s.y }, { s.x, s.y + 6.f }, { s.x - 6.f, s.y }, col, 1.5f);
         char buf[64];
         snprintf(buf, sizeof(buf), "%s %.0fm", e.label, dist);
         ImVec2 ts = ImGui::CalcTextSize(buf);
-        dl->AddText({ s.x - ts.x / 2.f, s.y + 8.f }, e.col, buf);
+        dl->AddText({ s.x - ts.x / 2.f, s.y + 8.f }, col, buf);
     }
 }
 
@@ -2261,12 +2458,113 @@ static void RunAimbot()
 // only once the crosshair is actually near the target, and never while a
 // bow is drawn. (An external cannot fire the game's sword remote; the
 // click travels through the exact same input path as your own mouse.)
+// ------------------------------------------------------- catvape helpers ---
+// shared with the teleport/exploit helpers below (definitions live here so
+// the killaura + catvape sections can use them too)
+struct Rot9 { float m[9]; };
+
+static bool PrimSane(uintptr_t prim)
+{
+    return prim >= 0x10000 && prim <= 0x7FFFFFFFFFFF && (prim & 0xF) == 0;
+}
+
+// rotation matrix facing `dir` (roblox columns are right/up/-forward)
+static Rot9 RotFaceDir(const Vec3& dir)
+{
+    Vec3 f = dir;
+    float fl = sqrtf(f.x * f.x + f.y * f.y + f.z * f.z);
+    if (fl < 1e-4f) f = { 0.f, 0.f, -1.f };
+    else { f.x /= fl; f.y /= fl; f.z /= fl; }
+    Vec3 up{ 0.f, 1.f, 0.f };
+    Vec3 r{ up.y * f.z - up.z * f.y, up.z * f.x - up.x * f.z, up.x * f.y - up.y * f.x };
+    float rl = sqrtf(r.x * r.x + r.y * r.y + r.z * r.z);
+    if (rl < 1e-4f) r = { 1.f, 0.f, 0.f };
+    else { r.x /= rl; r.y /= rl; r.z /= rl; }
+    Vec3 u{ f.y * r.z - f.z * r.y, f.z * r.x - f.x * r.z, f.x * r.y - f.y * r.x };
+    Rot9 m{};
+    m.m[0] = r.x; m.m[1] = u.x; m.m[2] = -f.x;
+    m.m[3] = r.y; m.m[4] = u.y; m.m[5] = -f.y;
+    m.m[6] = r.z; m.m[7] = u.z; m.m[8] = -f.z;
+    return m;
+}
+
+// milliseconds until the next click for a CatVape 'two slider' CPS pair
+// (uniform roll inside [min,max], like CPS.GetRandomValue())
+static DWORD CpsIntervalMs(float cpsMin, float cpsMax)
+{
+    float cps = cpsMin + (cpsMax - cpsMin) * Rand01();
+    if (cps < 1.f) cps = 1.f;
+    return (DWORD)(1000.f / cps);
+}
+
+// WASD keys -> flattened world-space move direction from camera yaw.
+// An external can't read Humanoid.MoveDirection, so CatVape modules that
+// use it (Speed / Fly / LongJump) get the same direction this way.
+static Vec3 InputMoveDir()
+{
+    float fx = 0.f, fz = 0.f;
+    if (key_down('W')) fz += 1.f;
+    if (key_down('S')) fz -= 1.f;
+    if (key_down('A')) fx -= 1.f;
+    if (key_down('D')) fx += 1.f;
+    if (fx == 0.f && fz == 0.f) return {};
+    auto& w = sdk::Get();
+    if (!w.camera) return {};
+    float rot[9]{};
+    g_mem.Read(w.camera + OFF("Camera", "Rotation"), rot, sizeof(rot));
+    Vec3 fwd{ -rot[2], 0.f, -rot[8] }, rgt{ rot[0], 0.f, rot[6] };
+    Vec3 d{ fwd.x * fz + rgt.x * fx, 0.f, fwd.z * fz + rgt.z * fx };
+    float l = sqrtf(d.x * d.x + d.z * d.z);
+    if (l < 1e-4f) return {};
+    d.x /= l; d.z /= l;
+    return d;
+}
+
+// own root part's flattened look vector (the cone origin CatVape kills for MaxAngle)
+static Vec3 LocalFacing()
+{
+    Vec3 f{ 0.f, 0.f, -1.f };
+    uintptr_t prim = LocalHrpPrimitive();
+    if (prim)
+    {
+        float rot[9]{};
+        g_mem.Read(prim + OFF("Primitive", "Rotation"), rot, sizeof(rot));
+        f = { -rot[2], 0.f, -rot[8] };
+        float l = sqrtf(f.x * f.x + f.z * f.z);
+        if (l > 1e-4f) { f.x /= l; f.z /= l; } else f = { 0.f, 0.f, -1.f };
+    }
+    return f;
+}
+
+// CatVape 'Face target': rotate our own HRP toward the target on the XZ
+// plane (RootPart.CFrame = lookAt) while preserving position + velocity.
+static void FaceLocalToward(const Vec3& target)
+{
+    uintptr_t prim = LocalHrpPrimitive();
+    if (!PrimSane(prim)) return;
+    Vec3 pos = g_mem.Read<Vec3>(prim + OFF("Primitive", "Position"));
+    Vec3 d{ target.x - pos.x, 0.f, target.z - pos.z };
+    if (d.x * d.x + d.z * d.z < 1e-6f) return;
+    Rot9 m = RotFaceDir(d);
+    g_mem.Write<Rot9>(prim + OFF("Primitive", "Rotation"), m);
+}
+
+// ------------------------------------------------------------- killaura ---
+// CatVape Killaura (games/universal.lua): candidates are entities within
+// 'Swing range' (sorted nearest-first like entitylib.AllPosition), filtered
+// by the 'Max angle' facing cone and wall check, capped at 'Max targets'.
+// Each CPS tick activates the tool once - here a real LMB SendInput click;
+// CatVape additionally firetouchinterests every part inside 'Attack range',
+// which an external can't do, so the nearest in-range candidate gets the
+// aim snap before the click (killauraAutoAim).
 static void RunKillaura()
 {
     g_killauraActive = false;
     if (!g_cfg.killauraEnabled || !g_mem.IsAttached()) return;
     if (!IsBedWars()) return;
     if (LocalToolIsBow()) return;
+    if (g_cfg.kaLimitToItems && !LocalToolIsSword()) return;
+    if (g_cfg.kaRequireMouse && !key_down(VK_LBUTTON)) return;
 
     static bool toggled = false, wasDown = false;
     if (!ActKey(g_cfg.killauraKey, g_cfg.killauraMode, toggled, wasDown)) return;
@@ -2274,19 +2572,21 @@ static void RunKillaura()
     if (g_players.empty()) return;
     if (g_cfg.aimbotKnockCheck && g_localKnocked) return;
 
-    float cx = g_localX, cy = g_localY;
-    const PlayerBox* best = nullptr;
-    float bestMetric = 1e9f;
-    Vec2 bestScreen{};
+    Vec3 lpos = CachedLocalPos();
+    Vec3 facing = LocalFacing();
     Vec3 eye{};
     bool wallOn = g_cfg.killauraWallCheck;
     if (wallOn)
     {
         UpdateOccluders();
-        Vec3 lp = CachedLocalPos();
-        eye = { lp.x, lp.y + 1.5f, lp.z };
+        eye = { lpos.x, lpos.y + 1.5f, lpos.z };
     }
 
+    // gather candidates in swing range (nearest first), then cone filter
+    static const PlayerBox* cand[16];
+    int nCand = 0;
+    std::vector<const PlayerBox*> sorted;
+    sorted.reserve(g_players.size());
     for (auto& p : g_players)
     {
         if (p.teammate && g_cfg.killauraTeamCheck) continue;
@@ -2294,62 +2594,105 @@ static void RunKillaura()
         if (IsWhitelisted(p.playerAddr)) continue;
         if (p.invisible && g_cfg.aimbotInvisCheck) continue;
         if (p.forcefield && g_cfg.aimbotFfCheck) continue;
-        if (p.dist > g_cfg.killauraRange) continue;
+        if (p.isNpc && !g_cfg.kaTargetNpcs) continue;
+        if (p.dist > g_cfg.kaSwingRange) continue;
+        sorted.push_back(&p);
+    }
+    std::sort(sorted.begin(), sorted.end(),
+        [](const PlayerBox* a, const PlayerBox* b) { return a->dist < b->dist; });
 
-        // lead the target by its velocity: the click lands ~90ms after the
-        // snap (input + ping), so aim where the head will be, not where it
-        // was - clicking the stale position is what drops registered hits
-        // against strafing targets
+    float halfCone = g_cfg.kaMaxAngle * 0.5f * 0.017453292f;
+    float cosHalf = cosf(halfCone);
+    for (auto* p : sorted)
+    {
+        if (nCand >= g_cfg.kaMaxTargets || nCand >= 16) break;
+        Vec3 d{ p->rootWorld.x - lpos.x, 0.f, p->rootWorld.z - lpos.z };
+        float dl = sqrtf(d.x * d.x + d.z * d.z);
+        if (dl > 1e-4f && g_cfg.kaMaxAngle < 360.f)
+        {
+            float dp = (d.x * facing.x + d.z * facing.z) / dl;
+            if (dp < cosHalf) continue; // outside the facing cone
+        }
+        if (wallOn && !g_occluders.empty() &&
+            RayBlockedSamples(eye, { p->rootWorld.x, p->rootWorld.y + 1.f, p->rootWorld.z }) >= 2)
+            continue;
+        cand[nCand++] = p;
+    }
+    if (!nCand) return;
+
+    // pick the engaged target by 'Target mode': Distance prefers the nearest
+    // candidate inside attack range, Health prefers the lowest-hp one
+    const PlayerBox* best = cand[0];
+    if (g_cfg.kaTargetMode == 1)
+    {
+        const PlayerBox* inRange = nullptr;
+        for (int i = 0; i < nCand; i++)
+        {
+            if (cand[i]->health < best->health) best = cand[i];
+            if (cand[i]->dist <= g_cfg.kaAttackRange &&
+                (!inRange || cand[i]->health < inRange->health))
+                inRange = cand[i];
+        }
+        if (inRange) best = inRange;
+    }
+    else
+        for (int i = 0; i < nCand; i++)
+            if (cand[i]->dist <= g_cfg.kaAttackRange) { best = cand[i]; break; }
+
+    // 'Air hit chance' - % of ticks allowed through while the target is
+    // airborne (vertical speed past a jump threshold)
+    if (g_cfg.kaAirHitChance < 100.f && fabsf(best->headVel.y) > 30.f &&
+        Rand01() * 100.f >= g_cfg.kaAirHitChance) return;
+
+    if (g_cfg.kaFaceTarget) FaceLocalToward(best->rootWorld);
+
+    // snap to the target so the swing's region check lands (external has
+    // no firetouchinterest, the click itself has to be on target).
+    // 'Swing only' skips this - clicks land wherever the user aims.
+    float cx = g_localX, cy = g_localY;
+    float aimDist = 0.f;
+    if (g_cfg.killauraAutoAim && g_cfg.kaSwingMode != 1)
+    {
         Vec3 aimWorld{
-            p.headWorld.x + p.headVel.x * 0.09f,
-            p.headWorld.y + p.headVel.y * 0.09f,
-            p.headWorld.z + p.headVel.z * 0.09f };
+            best->headWorld.x + best->headVel.x * 0.09f,
+            best->headWorld.y + best->headVel.y * 0.09f,
+            best->headWorld.z + best->headVel.z * 0.09f };
         if (g_cfg.aimbotPrediction)
         {
             float t = g_cfg.aimbotPredMs / 1000.f;
-            aimWorld.x += p.headVel.x * t;
-            aimWorld.y += p.headVel.y * t;
-            aimWorld.z += p.headVel.z * t;
+            aimWorld.x += best->headVel.x * t;
+            aimWorld.y += best->headVel.y * t;
+            aimWorld.z += best->headVel.z * t;
         }
         Vec2 hs;
-        if (!sdk::WorldToScreen(aimWorld, hs) || hs.x == -1.f) continue;
-        float dx = hs.x - cx, dy = hs.y - cy;
-        float d = sqrtf(dx * dx + dy * dy);
-        if (d > g_cfg.killauraFov) continue;
-        if (wallOn && !g_occluders.empty() &&
-            RayBlockedSamples(eye, { p.rootWorld.x, p.rootWorld.y + 1.f, p.rootWorld.z }) >= 2)
-            continue;
-
-        float metric = d + p.dist * 0.35f;
-        // blacklist priority: marked targets win over closer ones
-        if (g_blacklist.count(p.playerAddr)) metric *= 0.4f;
-        if (metric < bestMetric) { bestMetric = metric; best = &p; bestScreen = hs; }
-    }
-    if (!best) return;
-
-    float dx = bestScreen.x - cx, dy = bestScreen.y - cy;
-    float aimDist = sqrtf(dx * dx + dy * dy);
-
-    if (g_cfg.killauraAutoAim)
-    {
-        float dt = std::clamp(g_frameDt, 0.001f, 0.05f);
-        float f = 1.f - std::exp(-dt * 26.f);
-        if (aimDist > 1.5f) AimMove(dx * f, dy * f);
-        if (aimDist > 28.f) return; // don't swing at air while still travelling
+        if (sdk::WorldToScreen(aimWorld, hs) && hs.x != -1.f)
+        {
+            float dx = hs.x - cx, dy = hs.y - cy;
+            aimDist = sqrtf(dx * dx + dy * dy);
+            float dt = std::clamp(g_frameDt, 0.001f, 0.05f);
+            float f = 1.f - std::exp(-dt * 26.f);
+            if (aimDist > 1.5f) AimMove(dx * f, dy * f);
+            if (aimDist > 28.f) return; // don't swing at air while travelling
+        }
     }
 
-    static DWORD lastClick = 0;
+    if (g_cfg.kaSwingMode == 2) return; // 'No swing' - aim only, never click
+
+    // click only when the nearest target is inside attack range
+    if (best->dist > g_cfg.kaAttackRange) return;
+
+    static DWORD nextClick = 0;
     DWORD now = GetTickCount();
-    DWORD interval = (DWORD)(1000.f / std::max(1.f, g_cfg.killauraCps));
-    if (now - lastClick < interval) return;
-    lastClick = now;
+    if (now < nextClick) return;
+    nextClick = now + CpsIntervalMs(g_cfg.kaCpsMin, g_cfg.kaCpsMax);
     mouse_click();
 
     static DWORD lastLog = 0;
     if (now - lastLog > 3000)
     {
         lastLog = now;
-        Log("[nyx] killaura target='%s' dist=%.1f st aim=%.1f px", best->name.c_str(), best->dist, aimDist);
+        Log("[nyx] killaura target='%s' dist=%.1f st cand=%d aim=%.1f px",
+            best->name.c_str(), best->dist, nCand, aimDist);
     }
 }
 
@@ -2365,13 +2708,20 @@ struct HitboxEntry { uintptr_t prim = 0; Vec3 orig{}, expected{}; DWORD lastWrit
 static std::unordered_map<uintptr_t, HitboxEntry> g_hitboxMap; // part -> entry
 static bool g_hitboxActive = false;
 
-static bool PrimSane(uintptr_t prim)
-{
-    return prim >= 0x10000 && prim <= 0x7FFFFFFFFFFF && (prim & 0xF) == 0;
-}
-
 static Vec3 HitboxExpected(const Vec3& orig)
 {
+    // catvape HitBoxes 'Player' mode: a (3,6,3)+expand/5 box welded to the
+    // target's root - same effect written straight onto their HRP prim.
+    // minexe per-axis X/Y/Z (native 2x2x1): any axis dragged off native
+    // switches to direct sizes instead.
+    if (g_cfg.hitboxCv)
+    {
+        bool direct = g_cfg.hitboxCvX != 2.f || g_cfg.hitboxCvY != 2.f ||
+                      g_cfg.hitboxCvZ != 1.f;
+        if (direct) return { g_cfg.hitboxCvX, g_cfg.hitboxCvY, g_cfg.hitboxCvZ };
+        float e = g_cfg.hitboxCvExpand / 5.f;
+        return { 3.f + e, 6.f + e, 3.f + e };
+    }
     Vec3 ns{ orig.x * g_cfg.hitboxMult, orig.y * g_cfg.hitboxMult, orig.z * g_cfg.hitboxMult };
     if (g_cfg.hitboxMaxStuds > 0.f)
     {
@@ -2456,10 +2806,13 @@ static void ScanHitboxParts()
         {
             std::string cn = c.GetName();
             if (!IsPartClass(c.GetClassName())) continue;
+            // catvape mode expands the root only; classic mode prefers the
+            // game's own Hitbox* parts and falls back to Head/HRP
             if (cn.find("Hitbox") != std::string::npos) hbParts.push_back(c.addr);
-            else if (cn == "Head" || cn == "HumanoidRootPart") fallbackParts.push_back(c.addr);
+            else if (cn == "HumanoidRootPart" || (!g_cfg.hitboxCv && cn == "Head"))
+                fallbackParts.push_back(c.addr);
         }
-        auto& use = hbParts.empty() ? fallbackParts : hbParts;
+        auto& use = (hbParts.empty() || g_cfg.hitboxCv) ? fallbackParts : hbParts;
         for (uintptr_t part : use)
         {
             uintptr_t prim = g_mem.ReadPtr(part + OFF("BasePart", "Primitive"));
@@ -2815,16 +3168,339 @@ static void RunAntiVoid()
     }
     if (pos.y < g_voidPeakY - g_cfg.antiVoidDist)
     {
-        Vec3 np{ pos.x, g_voidPeakY - 2.f, pos.z };
-        g_mem.Write<Vec3>(prim + OFF("Primitive", "Position"), np);
-        g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"), { 0.f, 0.f, 0.f });
+        if (g_cfg.antiVoidMode == 1)
+        {
+            // CatVape AntiFall 'Velocity' mode: touching the rescue part
+            // sets Velocity.y = 100 - emulate by launching once on the fall
+            Vec3 v = g_mem.Read<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"));
+            v.y = 100.f;
+            g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"), v);
+            g_voidPeakY = pos.y; g_voidPeakAt = now;
+        }
+        else
+        {
+            Vec3 np{ pos.x, g_voidPeakY - 2.f, pos.z };
+            g_mem.Write<Vec3>(prim + OFF("Primitive", "Position"), np);
+            g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"), { 0.f, 0.f, 0.f });
+        }
         static DWORD lastLog = 0;
         if (now - lastLog > 2000)
         {
             lastLog = now;
-            Log("[nyx] anti-void rescue y=%.1f -> %.1f", pos.y, np.y);
+            Log("[nyx] anti-void rescue y=%.1f mode=%d", pos.y, g_cfg.antiVoidMode);
         }
     }
+}
+
+// ==================================================================
+// catvape parity - ported modules. Values/behaviour follow the leaked
+// CatV5 source; executor-only mechanics are noted per-function.
+// ==================================================================
+
+static float RayHitT(const Vec3& eye, const Vec3& tgt); // defined below
+
+// ---------------- velocity (anti-knockback) ----------------
+// CatVape hooks bedwars.KnockbackUtil.applyKnockback and multiplies the
+// knockback vector by H%/V% (Chance roll, optional targeting check vs an
+// enemy within 50 studs). An external can't hook the function, so this
+// watches our root's velocity and scales knockback-like spikes by the
+// same percentages - identical end result on the knockback itself.
+static void RunCvVelocity()
+{
+    static bool kbArmed = false, kbAllowed = false;
+    bool on = g_cfg.cvVelOn && g_mem.IsAttached() && GameFocused();
+    if (!on || !g_localHrpAddr) { kbArmed = false; return; }
+    uintptr_t prim = LocalHrpPrimitive();
+    if (!PrimSane(prim)) return;
+
+    Vec3 vel = g_mem.Read<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"));
+    float hs = sqrtf(vel.x * vel.x + vel.z * vel.z);
+    // normal walk/sprint tops out ~23-30 st/s; knockback spikes past this
+    bool spike = hs > 30.f || fabsf(vel.y) > 38.f;
+    if (!spike) { kbArmed = false; return; }
+
+    if (!kbArmed)
+    {
+        kbArmed = true;
+        kbAllowed = Rand01() * 100.f <= g_cfg.cvVelChance;
+        if (kbAllowed && g_cfg.cvVelTargeting)
+        {
+            bool tgt = false;
+            for (auto& p : g_players)
+                if (!p.teammate && p.dist <= 50.f) { tgt = true; break; }
+            if (!tgt) kbAllowed = false;
+        }
+    }
+    if (!kbAllowed) return;
+    Vec3 nv{ vel.x * g_cfg.cvVelH / 100.f, vel.y * g_cfg.cvVelV / 100.f,
+             vel.z * g_cfg.cvVelH / 100.f };
+    g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"), nv);
+}
+
+// ---------------- speed / fly / jumps ----------------
+static float g_cvBoostSpeed = 0.f;
+static DWORD g_cvBoostEnd = 0;
+static float g_cvPrevHp = -1.f;
+static float g_cvHjArc = 0.f;      // cframe high-jump arc velocity
+static DWORD g_cvHjLast = 0;
+static DWORD g_cvLipExempt = 0;    // longjump auto-disable grace
+static DWORD g_cvAirFrom = 0;      // last time airborne detected
+static DWORD g_cvFlyAir = 0;       // airborne tracking for TP Down
+static int   g_cvTpState = 0;      // 0 none, 1 teleported down
+static float g_cvTpOldY = 0.f;
+static DWORD g_cvTpTick = 0;
+
+// grounded = a collider within 4.5 studs below; falls back to |vel.y|<0.5
+static bool GroundedNow(const Vec3& pos, const Vec3& vel)
+{
+    if (!g_occluders.empty())
+        return RayHitT(pos, { pos.x, pos.y - 4.5f, pos.z }) >= 0.f;
+    return fabsf(vel.y) < 0.5f;
+}
+
+static void CvHighJumpOnce(uintptr_t prim, const Vec3& pos, const Vec3& vel)
+{
+    float jumpHeight = 7.2f;
+    if (g_cfg.cvHighJumpMode == 0)          // Velocity: vel.y = Value
+    {
+        g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"),
+                          { vel.x, g_cfg.cvHighJumpVel, vel.z });
+    }
+    else
+    {
+        float start = std::max(g_cfg.cvHighJumpVel - jumpHeight, 0.f);
+        if (g_cfg.cvHighJumpMode == 1)      // CFrame: stepped arc
+            g_cvHjArc = start;
+        else                                // Instant: full arc at once
+        {
+            float peak = start * start / (2.f * 196.2f); // roblox gravity
+            Vec3 np{ pos.x, pos.y + peak, pos.z };
+            g_mem.Write<Vec3>(prim + OFF("Primitive", "Position"), np);
+        }
+    }
+}
+
+static void RunCvMove()
+{
+    bool want = g_cfg.cvSpeedOn || g_cfg.cvFlyOn || g_cfg.cvHighJumpOn || g_cfg.cvLongJumpOn;
+    static bool wasOn = false;
+    if (!want || !g_mem.IsAttached() || !GameFocused() || g_cfg.menuVisible)
+    {
+        if (wasOn) { g_cvBoostEnd = 0; g_cvPrevHp = -1.f; g_cvHjArc = 0.f;
+                     g_cvAirFrom = 0; g_cvTpState = 0; }
+        wasOn = false;
+        return;
+    }
+    uintptr_t prim = LocalHrpPrimitive();
+    if (!prim || !g_localHrpAddr) { wasOn = false; return; }
+
+    DWORD now = GetTickCount();
+    float dt = std::clamp(g_frameDt, 0.001f, 0.05f);
+    Vec3 pos = g_mem.Read<Vec3>(prim + OFF("Primitive", "Position"));
+    Vec3 vel = g_mem.Read<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"));
+    float velo = sqrtf(vel.x * vel.x + vel.z * vel.z); // current horizontal speed
+    Vec3 dir = InputMoveDir();
+    bool moving = (dir.x != 0.f || dir.z != 0.f);
+    bool bw = IsBedWars();
+    if (!wasOn) { g_cvLipExempt = now + 100; wasOn = true; }
+
+    // damage boost: a health drop means we took knockback - CatVape converts
+    // it to a speed boost for 0.3s (0.7s when the impulse was >= 20)
+    uintptr_t hum = LocalHumanoid();
+    if (hum && g_cfg.cvSpeedOn && g_cfg.cvSpeedBoost)
+    {
+        float hp = g_mem.Read<float>(hum + OFF("Humanoid", "Health"));
+        if (g_cvPrevHp >= 0.f && hp < g_cvPrevHp && hp > 0.f && velo > 0.f)
+        {
+            float kb = velo * 1.1f;
+            g_cvBoostEnd = now + (DWORD)((kb >= 20.f ? 700.f : 300.f));
+            g_cvBoostSpeed = kb;
+        }
+        g_cvPrevHp = hp;
+    }
+
+    // ---------- Speed (CFrame mode; 'Bedwars' mode edits a module
+    // constant, impossible externally - CFrame is the default anyway) ----
+    if (g_cfg.cvSpeedOn && moving && !g_cfg.cvFlyOn)
+    {
+        float boost = (now < g_cvBoostEnd) ? g_cvBoostSpeed : 0.f;
+        float step = std::max(g_cfg.cvSpeedVal - velo + boost, 0.f) * dt;
+        Vec3 dest{ dir.x * step, 0.f, dir.z * step };
+        if (g_cfg.cvSpeedWall && !g_occluders.empty() && (dest.x || dest.z))
+        {
+            float t = RayHitT(pos, { pos.x + dest.x, pos.y, pos.z + dest.z });
+            if (t >= 0.f) { dest.x *= t * 0.9f; dest.z *= t * 0.9f; }
+        }
+        if (dest.x || dest.z)
+            g_mem.Write<Vec3>(prim + OFF("Primitive", "Position"),
+                              { pos.x + dest.x, pos.y, pos.z + dest.z });
+        g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"),
+                          { dir.x * velo, vel.y, dir.z * velo });
+
+        static DWORD lastAj = 0;
+        if (g_cfg.cvSpeedAutoJump && (g_killauraActive || g_cfg.cvSpeedAlwaysJump) &&
+            now - lastAj > 240)
+        {
+            lastAj = now;
+            INPUT in[2]{};
+            in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = VK_SPACE;
+            in[1].type = INPUT_KEYBOARD; in[1].ki.wVk = VK_SPACE;
+            in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+            SendInput(2, in, sizeof(in[0]));
+        }
+    }
+
+    // ---------- Fly ----------
+    if (g_cfg.cvFlyOn)
+    {
+        int up = key_down(VK_SPACE) ? 1 : 0;
+        int down = key_down(VK_LSHIFT) ? -1 : 0;
+        // CatVape: mass = 1.5 + (flyAllowed and 6 or 0)*osc + (up+down)*vert
+        // flyAllowed = balloons or matchState==2 - in a match we oscillate
+        // velY (gravity-cancel trick); outside we hold the flat 1.5 lift.
+        double sec = now / 1000.0;
+        float osc = fmod(sec, 0.4) < 0.2 ? -1.f : 1.f;
+        float mass = 1.5f + (bw ? 6.f : 0.f) * osc + (up + down) * g_cfg.cvFlyVert;
+
+        float step = std::max(g_cfg.cvFlySpeed - velo, 0.f) * dt;
+        Vec3 dest{ dir.x * step, 0.f, dir.z * step };
+        if (g_cfg.cvFlyWall && !g_occluders.empty() && (dest.x || dest.z))
+        {
+            float t = RayHitT(pos, { pos.x + dest.x, pos.y, pos.z + dest.z });
+            if (t >= 0.f) { dest.x *= t * 0.9f; dest.z *= t * 0.9f; }
+        }
+        if (dest.x || dest.z)
+            g_mem.Write<Vec3>(prim + OFF("Primitive", "Position"),
+                              { pos.x + dest.x, pos.y, pos.z + dest.z });
+        g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"),
+                          { dir.x * velo, mass, dir.z * velo });
+
+        // TP Down (CatVape's non-allowed fallback): after >2s airborne, TP
+        // to the ground briefly then restore - reads as a landing.
+        if (g_cfg.cvFlyTpDown && !bw && !g_occluders.empty())
+        {
+            if (g_cvTpState == 0)
+            {
+                if (GroundedNow(pos, vel)) g_cvFlyAir = now;
+                else if (g_cvFlyAir && now - g_cvFlyAir > 2000)
+                {
+                    float t = RayHitT(pos, { pos.x, pos.y - 1000.f, pos.z });
+                    if (t >= 0.f)
+                    {
+                        g_cvTpOldY = pos.y;
+                        g_cvTpTick = now + 110;
+                        float gy = pos.y - t * 1000.f + 3.f; // hit + hipheight
+                        g_mem.Write<Vec3>(prim + OFF("Primitive", "Position"),
+                                          { pos.x, gy, pos.z });
+                        g_cvTpState = 1;
+                    }
+                }
+            }
+            else if (now > g_cvTpTick)
+            {
+                g_mem.Write<Vec3>(prim + OFF("Primitive", "Position"),
+                                  { pos.x, g_cvTpOldY, pos.z });
+                g_cvTpState = 0; g_cvFlyAir = now;
+            }
+        }
+        else g_cvTpState = 0;
+    }
+    else g_cvTpState = 0;
+
+    // ---------- High Jump ----------
+    if (g_cfg.cvHighJumpOn)
+    {
+        if (g_cfg.cvHighJumpAutoDisable)   // catvape: jump() then Toggle()
+        {
+            CvHighJumpOnce(prim, pos, vel);
+            g_cfg.cvHighJumpOn = false;
+        }
+        else if (key_down(VK_SPACE) && now - g_cvHjLast > 150)
+        {
+            g_cvHjLast = now;
+            CvHighJumpOnce(prim, pos, vel);
+        }
+    }
+    else g_cvHjArc = 0.f;
+    if (g_cvHjArc > 0.f)                   // CFrame-mode arc continuation
+    {
+        g_mem.Write<Vec3>(prim + OFF("Primitive", "Position"),
+                          { pos.x, pos.y + g_cvHjArc * dt, pos.z });
+        g_cvHjArc -= 196.2f * dt;
+        if (g_cvHjArc < 0.f) g_cvHjArc = 0.f;
+    }
+
+    // ---------- Long Jump ----------
+    if (g_cfg.cvLongJumpOn && moving)
+    {
+        if (g_cfg.cvLongJumpMode == 0)
+            g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"),
+                              { dir.x * g_cfg.cvLongJumpSpeed, vel.y,
+                                dir.z * g_cfg.cvLongJumpSpeed });
+        else
+            g_mem.Write<Vec3>(prim + OFF("Primitive", "Position"),
+                              { pos.x + dir.x * g_cfg.cvLongJumpSpeed * dt, pos.y,
+                                pos.z + dir.z * g_cfg.cvLongJumpSpeed * dt });
+    }
+    // Auto Disable: once the exempt window passed, landing toggles it off
+    if (g_cfg.cvLongJumpOn && g_cfg.cvLongJumpAutoDisable && now > g_cvLipExempt)
+    {
+        if (GroundedNow(pos, vel))
+        {
+            if (g_cvAirFrom) g_cfg.cvLongJumpOn = false;
+        }
+        else g_cvAirFrom = now;
+    }
+}
+
+// ---------------- auto clicker ----------------
+// CatVape AutoClicker: while LMB is held, attack at CPS [min,max]
+// (place blocks does the same on RMB at Block CPS).
+static void RunAutoClicker()
+{
+    if (!g_cfg.cvAcOn || !g_mem.IsAttached() || !GameFocused() || g_cfg.menuVisible)
+        return;
+    static DWORD nextL = 0, nextR = 0;
+    DWORD now = GetTickCount();
+    if (key_down(VK_LBUTTON))
+    {
+        if (now >= nextL)
+        {
+            nextL = now + CpsIntervalMs(g_cfg.cvAcCpsMin, g_cfg.cvAcCpsMax);
+            mouse_click();
+        }
+    }
+    else nextL = 0;
+    if (g_cfg.cvAcBlocks && key_down(VK_RBUTTON))
+    {
+        if (now >= nextR)
+        {
+            nextR = now + CpsIntervalMs(g_cfg.cvAcBlockMin, g_cfg.cvAcBlockMax);
+            mouse_rclick();
+        }
+    }
+    else nextR = 0;
+}
+
+// ---------------- health hud (catvape 'Health') ----------------
+// Centered "hp ❤" under the crosshair, colour = HSV(hp/max/2.8, .86, 1)
+static void DrawCvHealth(ImDrawList* dl)
+{
+    if (!g_cfg.cvHealthHud || !g_mem.IsAttached()) return;
+    uintptr_t hum = LocalHumanoid();
+    if (!hum) return;
+    float hp = g_mem.Read<float>(hum + OFF("Humanoid", "Health"));
+    float maxHp = g_mem.Read<float>(hum + OFF("Humanoid", "MaxHealth"));
+    if (maxHp <= 0.f) return;
+    float hr, hg, hb;
+    ImGui::ColorConvertHSVtoRGB(std::clamp(hp / maxHp, 0.f, 1.f) / 2.8f, 0.86f, 1.f, hr, hg, hb);
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%d \xe2\x9d\xa4", (int)roundf(hp)); // "hp ❤"
+    ImFont* font = g_nyxFontBold ? g_nyxFontBold : ImGui::GetFont();
+    ImVec2 ts = font->CalcTextSizeA(18.f * g_cfg.uiScale, FLT_MAX, 0.f, buf);
+    dl->AddText(font, 18.f * g_cfg.uiScale,
+        { g_localX + 6.f - ts.x / 2.f, g_localY + 30.f },
+        ImGui::ColorConvertFloat4ToU32({ hr, hg, hb, 1.f }), buf);
 }
 
 // ==================================================================
@@ -2833,8 +3509,7 @@ static void RunAntiVoid()
 // ==================================================================
 
 // ---------------- teleport/primitive helpers ----------------
-
-struct Rot9 { float m[9]; };
+// Rot9 / RotFaceDir / PrimSane live with the catvape helpers above.
 
 // write the local HRP primitive's transform - every teleport-style
 // exploit funnels through here so position/rotation/velocity stay
@@ -2851,26 +3526,6 @@ static bool WriteLocalTransform(const Vec3& pos, const Rot9* rot = nullptr)
     Vec3 zero{};
     g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"), zero);
     return true;
-}
-
-// rotation matrix facing `dir` (roblox columns are right/up/-forward)
-static Rot9 RotFaceDir(const Vec3& dir)
-{
-    Vec3 f = dir;
-    float fl = sqrtf(f.x * f.x + f.y * f.y + f.z * f.z);
-    if (fl < 1e-4f) f = { 0.f, 0.f, -1.f };
-    else { f.x /= fl; f.y /= fl; f.z /= fl; }
-    Vec3 up{ 0.f, 1.f, 0.f };
-    Vec3 r{ up.y * f.z - up.z * f.y, up.z * f.x - up.x * f.z, up.x * f.y - up.y * f.x };
-    float rl = sqrtf(r.x * r.x + r.y * r.y + r.z * r.z);
-    if (rl < 1e-4f) r = { 1.f, 0.f, 0.f };
-    else { r.x /= rl; r.y /= rl; r.z /= rl; }
-    Vec3 u{ f.y * r.z - f.z * r.y, f.z * r.x - f.x * r.z, f.x * r.y - f.y * r.x };
-    Rot9 m{};
-    m.m[0] = r.x; m.m[1] = u.x; m.m[2] = -f.x;
-    m.m[3] = r.y; m.m[4] = u.y; m.m[5] = -f.y;
-    m.m[6] = r.z; m.m[7] = u.z; m.m[8] = -f.z;
-    return m;
 }
 
 // own character's part instances (noclip + highlight-local), recached
@@ -3403,6 +4058,430 @@ static void RunGameFeatures()
     }
 }
 
+// ==================================================================
+// minexe-parity features (pure-external tier)
+// ==================================================================
+
+// ---- world visuals: Lighting.FogEnd/FogStart/Brightness/Exposure writes.
+// Originals are captured the first time anything turns on and restored the
+// moment every option is off again.
+static uintptr_t g_lighting = 0;
+static DWORD g_lightingAt = 0;
+static uintptr_t LightingService()
+{
+    DWORD now = GetTickCount();
+    if (g_lighting && now < g_lightingAt) return g_lighting;
+    g_lightingAt = now + 5000;
+    g_lighting = 0;
+    auto& w = sdk::Get();
+    if (w.dataModel) g_lighting = Instance(w.dataModel).FindFirstChild("Lighting").addr;
+    return g_lighting;
+}
+
+static struct { bool cap = false; float fogEnd = 0, fogStart = 0, bright = 0, expo = 0; } g_litOrig;
+static DWORD g_litWriteAt = 0;
+static void ApplyWorldVisuals()
+{
+    uintptr_t li = LightingService();
+    if (!li) return;
+    uintptr_t fogEndO = OFF("Lighting", "FogEnd");
+    uintptr_t fogStartO = OFF("Lighting", "FogStart");
+    uintptr_t brightO = OFF("Lighting", "Brightness");
+    uintptr_t expoO = OFF("Lighting", "ExposureCompensation");
+    if (!fogEndO && !brightO && !expoO) return;
+    bool any = g_cfg.mxNoFog || g_cfg.mxBrightnessOn || g_cfg.mxExposureOn;
+    if (!any && !g_litOrig.cap) return;
+    DWORD now = GetTickCount();
+    if (!g_litOrig.cap)
+    {
+        g_litOrig.cap = true;
+        if (fogEndO) g_litOrig.fogEnd = g_mem.Read<float>(li + fogEndO);
+        if (fogStartO) g_litOrig.fogStart = g_mem.Read<float>(li + fogStartO);
+        if (brightO) g_litOrig.bright = g_mem.Read<float>(li + brightO);
+        if (expoO) g_litOrig.expo = g_mem.Read<float>(li + expoO);
+    }
+    if (now - g_litWriteAt < 150) return;
+    g_litWriteAt = now;
+    if (fogEndO && fogStartO)
+    {
+        if (g_cfg.mxNoFog)
+        {
+            g_mem.Write<float>(li + fogStartO, 999998.f);
+            g_mem.Write<float>(li + fogEndO, 1000000.f);
+        }
+        else
+        {
+            g_mem.Write<float>(li + fogStartO, g_litOrig.fogStart);
+            g_mem.Write<float>(li + fogEndO, g_litOrig.fogEnd);
+        }
+    }
+    if (brightO)
+        g_mem.Write<float>(li + brightO, g_cfg.mxBrightnessOn ? g_cfg.mxBrightness : g_litOrig.bright);
+    if (expoO)
+        g_mem.Write<float>(li + expoO, g_cfg.mxExposureOn ? g_cfg.mxExposure : g_litOrig.expo);
+}
+
+// ---- fling: spin our root at 'Spin speed' rad/s and drive it into the
+// nearest enemy so the physics shove launches them (minexe Blatant tab)
+static void RunFling()
+{
+    static bool spinning = false;
+    auto stopSpin = [&] {
+        if (!spinning) return;
+        spinning = false;
+        uintptr_t p = LocalHrpPrimitive();
+        if (PrimSane(p))
+            g_mem.Write<Vec3>(p + OFF("Primitive", "AssemblyAngularVelocity"), {});
+    };
+    if (!g_cfg.mxFling || !g_mem.IsAttached() || !IsBedWars() || g_cfg.menuVisible)
+    {
+        stopSpin();
+        return;
+    }
+    uintptr_t prim = LocalHrpPrimitive();
+    if (!PrimSane(prim)) return;
+
+    const PlayerBox* best = nullptr;
+    Vec3 lpos = CachedLocalPos();
+    for (auto& p : g_players)
+    {
+        if (p.teammate || p.isNpc) continue;
+        if (p.dist > 60.f) continue;
+        if (!best || p.dist < best->dist) best = &p;
+    }
+    if (!best) { stopSpin(); return; }
+
+    spinning = true;
+    g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyAngularVelocity"),
+        { 0.f, g_cfg.mxFlingPower, 0.f });
+    Vec3 d{ best->rootWorld.x - lpos.x, 0.f, best->rootWorld.z - lpos.z };
+    float l = sqrtf(d.x * d.x + d.z * d.z);
+    if (l > 1e-3f)
+    {
+        Vec3 v = g_mem.Read<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"));
+        const float drive = 80.f;
+        g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"),
+            { d.x / l * drive, v.y, d.z / l * drive });
+    }
+}
+
+// ---- freecam: WASD moves the camera itself (client keeps re-anchoring it,
+// so we rewrite Position every frame). Character velocity is zeroed while
+// it runs - 'your character stays frozen'.
+static void RunFreecam()
+{
+    static bool toggled = false, wasDown = false;
+    bool on = g_cfg.mxFreecam && g_mem.IsAttached() &&
+        ActKey(g_cfg.mxFreecamKey, g_cfg.mxFreecamMode, toggled, wasDown);
+    auto& w = sdk::Get();
+    if (!on || !w.camera) return;
+    uintptr_t posO = OFF("Camera", "Position");
+    if (!posO) return;
+
+    uintptr_t prim = LocalHrpPrimitive();
+    if (PrimSane(prim))
+        g_mem.Write<Vec3>(prim + OFF("Primitive", "AssemblyLinearVelocity"), {});
+
+    Vec3 move = InputMoveDir();
+    float up = 0.f;
+    if (key_down(VK_SPACE)) up += 1.f;
+    if (key_down(VK_CONTROL)) up -= 1.f;
+    float sp = g_cfg.mxFreecamSpeed * (key_down(VK_SHIFT) ? 0.25f : 1.f);
+    float dt = std::clamp(g_frameDt, 0.001f, 0.05f);
+
+    Vec3 pos = g_mem.Read<Vec3>(w.camera + posO);
+    pos.x += move.x * sp * dt;
+    pos.y += up * sp * dt;
+    pos.z += move.z * sp * dt;
+    g_mem.Write<Vec3>(w.camera + posO, pos);
+}
+
+// ---- spectate: park the camera behind the selected player, facing where
+// they face. g_cfg.mxSpectate is the index into g_players (-1 = off).
+static void RunSpectate()
+{
+    if (g_cfg.mxSpectate < 0 || !g_mem.IsAttached()) return;
+    auto& w = sdk::Get();
+    uintptr_t posO = OFF("Camera", "Position"), rotO = OFF("Camera", "Rotation");
+    if (!w.camera || !posO || !rotO) return;
+    if (g_cfg.mxSpectate >= (int)g_players.size()) return;
+    const PlayerBox& t = g_players[g_cfg.mxSpectate];
+
+    Vec3 fwd = t.lookDir;
+    if (fwd.x == 0.f && fwd.z == 0.f) fwd = { 0.f, 0.f, -1.f };
+    Vec3 cam{ t.headWorld.x - fwd.x * 9.f, t.headWorld.y + 3.5f, t.headWorld.z - fwd.z * 9.f };
+    g_mem.Write<Vec3>(w.camera + posO, cam);
+    Rot9 m = RotFaceDir({ t.headWorld.x - cam.x, t.headWorld.y - cam.y, t.headWorld.z - cam.z });
+    g_mem.Write<Rot9>(w.camera + rotO, m);
+}
+
+// ---- headless: shrink own Head prim (cosmetic headless look)
+static void RunHeadless()
+{
+    static uintptr_t headPart = 0, headPrim = 0;
+    static Vec3 origSize{ 1.2f, 1.f, 1.1f };
+    static bool applied = false;
+    static DWORD scanAt = 0;
+
+    if (!g_cfg.mxHeadless || !g_mem.IsAttached())
+    {
+        if (applied && headPrim && PrimSane(headPrim))
+            g_mem.Write<Vec3>(headPrim + OFF("Primitive", "Size"), origSize);
+        applied = false; headPart = headPrim = 0;
+        return;
+    }
+    DWORD now = GetTickCount();
+    auto& w = sdk::Get();
+    if (!w.localPlayer) return;
+    if (now >= scanAt || !headPart)
+    {
+        scanAt = now + 2000;
+        uintptr_t ch = g_mem.ReadPtr(w.localPlayer + OFF("Player", "ModelInstance"));
+        uintptr_t newHead = 0;
+        if (ch)
+            for (auto& c : Instance(ch).GetChildren())
+                if (c.GetName() == "Head") { newHead = c.addr; break; }
+        if (newHead != headPart)
+        {
+            headPart = newHead;
+            headPrim = headPart ? g_mem.ReadPtr(headPart + OFF("BasePart", "Primitive")) : 0;
+            applied = false;
+        }
+    }
+    if (!headPrim || !PrimSane(headPrim)) return;
+    if (!applied)
+    {
+        origSize = g_mem.Read<Vec3>(headPrim + OFF("Primitive", "Size"));
+        if (origSize.x > 0.01f) applied = true;
+    }
+    if (applied)
+        g_mem.Write<Vec3>(headPrim + OFF("Primitive", "Size"), { 0.001f, 0.001f, 0.001f });
+}
+
+// ---- auto collect: presses the prompt key near metals / bees / stars
+// (minexe Auto Collect - Roblox must be focused)
+static void RunAutoCollect()
+{
+    if (!g_cfg.mxAutoCollect || !g_mem.IsAttached() || !IsBedWars() ||
+        g_cfg.menuVisible || !GameFocused()) return;
+    static DWORD nextPress = 0;
+    DWORD now = GetTickCount();
+    if (now < nextPress) return;
+    Vec3 lp = CachedLocalPos();
+    for (auto& e : g_objEsp)
+    {
+        if (strncmp(e.label, "METAL", 5) != 0 && strncmp(e.label, "BEE", 3) != 0 &&
+            strncmp(e.label, "CRIT", 4) != 0 && strncmp(e.label, "VITALITY", 8) != 0)
+            continue;
+        Vec3 p = Instance::PartPosition(e.part);
+        float dx = p.x - lp.x, dy = p.y - lp.y, dz = p.z - lp.z;
+        if (dx * dx + dy * dy + dz * dz > 64.f) continue; // 8 studs
+        keybd_event('E', 0, 0, 0);
+        keybd_event('E', 0, KEYEVENTF_KEYUP, 0);
+        nextPress = now + 350;
+        break;
+    }
+}
+
+// ---- bed alarm + bed defense bookkeeping. g_beds/g_myBed live next to
+// g_objEsp above; your bed is whichever bed you respawn closest to.
+static void Alert(const std::string& s)
+{
+    g_notifs.push_back({ s, ImGui::GetTime() + 4.5 });
+    if (g_notifs.size() > 6) g_notifs.erase(g_notifs.begin());
+    Log("[nyx] alert: %s", s.c_str());
+}
+
+static void RunBedAlarm()
+{
+    if (!g_cfg.mxBedAlarm || !g_mem.IsAttached() || g_beds.empty()) return;
+    auto& w = sdk::Get();
+    if (!w.localPlayer) return;
+    DWORD now = GetTickCount();
+
+    uintptr_t ch = g_mem.ReadPtr(w.localPlayer + OFF("Player", "ModelInstance"));
+    if (ch != g_alarmChar)
+    {
+        g_alarmChar = ch;
+        // respawn: nearest bed to our spawn point is ours
+        Vec3 lp = CachedLocalPos();
+        float bestD = 1e9f;
+        g_myBed = 0;
+        for (auto& b : g_beds)
+        {
+            float dx = b.pos.x - lp.x, dz = b.pos.z - lp.z;
+            float d = dx * dx + dz * dz;
+            if (d < bestD) { bestD = d; g_myBed = b.part; }
+        }
+    }
+    if (!g_myBed || now < g_alarmAt) return;
+
+    Vec3 bp{};
+    for (auto& b : g_beds) if (b.part == g_myBed) bp = b.pos;
+    if (bp.x == 0.f && bp.z == 0.f) return;
+
+    for (auto& p : g_players)
+    {
+        if (p.teammate || p.isNpc) continue;
+        float dx = p.rootWorld.x - bp.x, dz = p.rootWorld.z - bp.z;
+        if (dx * dx + dz * dz > g_cfg.mxBedAlarmRadius * g_cfg.mxBedAlarmRadius) continue;
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "!! %s is near YOUR bed !!", p.name.c_str());
+        Alert(buf);
+        g_alarmAt = now + 8000;
+        break;
+    }
+}
+
+// ---- cycler notifier: generator models may expose a respawn-countdown
+// attribute; when one is found we toast 'Notify before drop' seconds early.
+
+static void RunCyclerNotify()
+{
+    if (!g_cfg.mxCyclerNotify || g_genEta.empty()) return;
+    DWORD now = GetTickCount();
+    for (auto& [part, eta] : g_genEta)
+    {
+        if (eta <= 0.f || eta > g_cfg.mxCyclerEarly) continue;
+        if (now - g_genLastToast[part] < 30000) continue;
+        g_genLastToast[part] = now;
+        char buf[80];
+        std::snprintf(buf, sizeof(buf), "generator drops in %.0fs", eta);
+        Alert(buf);
+    }
+}
+
+// ---- intel overlay: bed defense labels, pearl alert, recall spy,
+// status affects, inventory-lite (armor + held tool beside the box)
+static void DrawIntel(ImDrawList* dl)
+{
+    if (!g_mem.IsAttached()) return;
+
+    if (g_cfg.mxBedDefense)
+        for (auto& b : g_beds)
+        {
+            if (b.part == g_myBed && g_cfg.espTeamCheck) continue; // 'BD team check'
+            Vec2 s;
+            if (!sdk::WorldToScreen({ b.pos.x, b.pos.y + 3.f, b.pos.z }, s) || s.x < 0.f) continue;
+            size_t n = 0;
+            if (auto it = g_bedDef.find(b.part); it != g_bedDef.end()) n = it->second.size();
+            char buf[48];
+            std::snprintf(buf, sizeof(buf), "DEF %zu", n);
+            ImU32 c = n >= 6 ? IM_COL32(120, 255, 130, 230) : IM_COL32(255, 110, 110, 230);
+            ImVec2 ts = ImGui::CalcTextSize(buf);
+            dl->AddText({ s.x - ts.x / 2.f, s.y }, c, buf);
+            for (auto& bp : g_bedDef[b.part])
+            {
+                Vec2 bs;
+                if (sdk::WorldToScreen(Instance::PartPosition(bp), bs) && bs.x >= 0.f)
+                    dl->AddRect({ bs.x - 3.f, bs.y - 3.f }, { bs.x + 3.f, bs.y + 3.f },
+                        IM_COL32(200, 200, 255, 180), 0.f, 0, 1.f);
+            }
+        }
+
+    if (!g_cfg.mxPearlAlert && !g_cfg.mxShowAffects && !g_cfg.mxRecallSpy &&
+        !g_cfg.mxInventoryEsp) return;
+    float lh = ImGui::GetTextLineHeight();
+    for (auto& p : g_players)
+    {
+        if (p.isNpc) continue;
+        float y = p.y1 - 4.f;
+        if (g_cfg.mxPearlAlert && ToLower(p.tool).find("pearl") != std::string::npos)
+        {
+            const char* t = "PEARL";
+            ImVec2 ts = ImGui::CalcTextSize(t);
+            dl->AddText({ p.headX - ts.x / 2.f, y - ts.y }, IM_COL32(180, 130, 255, 255), t);
+            y -= lh + 2.f;
+        }
+        if (g_cfg.mxRecallSpy && !p.recall.empty() && !(p.teammate && g_cfg.espTeamCheck))
+        {
+            char buf[64];
+            float sec = -1.f;
+            try { sec = std::stof(p.recall); } catch (...) {}
+            if (sec >= 0.f) std::snprintf(buf, sizeof(buf), "RECALLING %.1fs", sec);
+            else std::snprintf(buf, sizeof(buf), "RECALLING");
+            ImVec2 ts = ImGui::CalcTextSize(buf);
+            dl->AddText({ p.headX - ts.x / 2.f, y - ts.y }, IM_COL32(255, 220, 90, 255), buf);
+            y -= lh + 2.f;
+        }
+        if (g_cfg.mxShowAffects && !p.affects.empty())
+        {
+            std::string t = p.affects;
+            for (auto& c : t) c = (char)toupper((unsigned char)c);
+            ImVec2 ts = ImGui::CalcTextSize(t.c_str());
+            dl->AddText({ p.headX - ts.x / 2.f, y - ts.y }, IM_COL32(255, 150, 235, 240), t.c_str());
+            y -= lh + 2.f;
+        }
+        if (g_cfg.mxInventoryEsp && !(p.teammate && g_cfg.espTeamCheck))
+        {
+            float ix = p.x2 + 6.f, iy = p.y1 + 2.f;
+            if (!p.armor.empty())
+            {
+                std::string a = "AR " + p.armor;
+                dl->AddText({ ix, iy }, IM_COL32(160, 200, 255, 235), a.c_str());
+                iy += lh + 1.f;
+            }
+            if (!p.tool.empty())
+            {
+                std::string t2 = "T: " + p.tool;
+                dl->AddText({ ix, iy }, IM_COL32(220, 220, 160, 235), t2.c_str());
+            }
+        }
+    }
+}
+
+// ---- counter panel: live counts of the scanned esp objects
+static void DrawMxCounter(ImDrawList* dl)
+{
+    if (!g_cfg.mxCounter) return;
+    int orbs = 0, bees = 0, stars = 0, metals = 0, beds = 0, gens = 0;
+    for (auto& e : g_objEsp)
+    {
+        if (!strncmp(e.label, "BEE", 3)) bees++;
+        else if (!strncmp(e.label, "METAL", 5)) metals++;
+        else if (strstr(e.label, "STAR") || strstr(e.label, "VITALITY")) stars++;
+        else if (strstr(e.label, "ORB")) orbs++;
+        else if (!strncmp(e.label, "BED", 3)) beds++;
+        else if (strstr(e.label, "GEN") || strstr(e.label, "ORE")) gens++;
+    }
+    char buf[128];
+    std::snprintf(buf, sizeof(buf),
+        "ORBS %d   BEES %d   STARS %d   METALS %d   GENS %d   BEDS %d",
+        orbs, bees, stars, metals, gens, beds);
+    ImVec2 ts = ImGui::CalcTextSize(buf);
+    float x = ((float)g_width - ts.x) * 0.5f, y = 34.f;
+    dl->AddRectFilled({ x - 8.f, y - 4.f }, { x + ts.x + 8.f, y + ts.y + 4.f },
+        IM_COL32(12, 14, 18, 170), 6.f);
+    dl->AddText({ x, y }, IM_COL32(220, 225, 235, 255), buf);
+}
+
+// ---- info bar: fps + session time + roblox name, top-center, menu open only
+static void DrawInfoBar(ImDrawList* dl)
+{
+    if (!g_cfg.mxInfoBar || !g_cfg.menuVisible) return;
+    static DWORD bootAt = GetTickCount();
+    static std::string who;
+    static DWORD whoAt = 0;
+    DWORD now = GetTickCount();
+    if (now >= whoAt)
+    {
+        whoAt = now + 5000;
+        who.clear();
+        if (auto& w = sdk::Get(); w.localPlayer) who = Instance(w.localPlayer).GetName();
+    }
+    int fps = g_frameDt > 1e-5f ? (int)(1.f / g_frameDt + 0.5f) : 0;
+    DWORD sec = (now - bootAt) / 1000;
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "%d FPS   |   %02d:%02d:%02d   |   %s",
+        fps, (int)(sec / 3600), (int)((sec / 60) % 60), (int)(sec % 60),
+        who.empty() ? "roblox" : who.c_str());
+    ImVec2 ts = ImGui::CalcTextSize(buf);
+    float x = ((float)g_width - ts.x) * 0.5f, y = 8.f;
+    dl->AddRectFilled({ x - 10.f, y - 4.f }, { x + ts.x + 10.f, y + ts.y + 4.f },
+        IM_COL32(10, 12, 16, 190), 6.f);
+    dl->AddText({ x, y }, IM_COL32(200, 255, 210, 255), buf);
+}
+
 // ------------------------------------------------------------------ HUD ---
 // Everything drawn on screen outside the menu is gated by the master
 // hudEnabled switch (Config tab -> ON-SCREEN HUD), then by its own toggle.
@@ -3633,6 +4712,26 @@ static void DrawAimbotTab(const NyxPalette& p)
     NyxToggle("Team check (ka)", &g_cfg.killauraTeamCheck, p);
     NyxToggle("Health check (ka)", &g_cfg.killauraHealthCheck, p);
     NyxToggle("Wall check (ka)", &g_cfg.killauraWallCheck, p);
+    // catvape/minexe killaura options
+    NyxSliderFloat("Swing range##ka", &g_cfg.kaSwingRange, 5.f, 30.f, "%.0f st");
+    NyxSliderFloat("Attack range##ka", &g_cfg.kaAttackRange, 5.f, 30.f, "%.0f st");
+    NyxSliderFloat("Max angle##ka", &g_cfg.kaMaxAngle, 30.f, 360.f, "%.0f deg");
+    {
+        float mt = (float)g_cfg.kaMaxTargets;
+        if (NyxSliderFloat("Max targets##ka", &mt, 1.f, 10.f, "%.0f"))
+            g_cfg.kaMaxTargets = (int)mt;
+    }
+    NyxSliderFloat("CPS min##ka", &g_cfg.kaCpsMin, 1.f, 20.f, "%.0f");
+    NyxSliderFloat("CPS max##ka", &g_cfg.kaCpsMax, 1.f, 20.f, "%.0f");
+    const char* kaTargets[] = { "Distance", "Health" };
+    NyxCombo("Target mode##ka", &g_cfg.kaTargetMode, kaTargets, 2);
+    NyxSliderFloat("Air hit chance##ka", &g_cfg.kaAirHitChance, 0.f, 100.f, "%.0f%%");
+    const char* kaSwings[] = { "Normal", "Swing only", "No swing" };
+    NyxCombo("Swing mode##ka", &g_cfg.kaSwingMode, kaSwings, 3);
+    NyxToggle("Require left mouse", &g_cfg.kaRequireMouse, p);
+    NyxToggle("Face target (ka)", &g_cfg.kaFaceTarget, p);
+    NyxToggle("Limit to items", &g_cfg.kaLimitToItems, p);
+    NyxToggle("Target NPCs", &g_cfg.kaTargetNpcs, p);
     ImGui::EndDisabled();
     ImGui::Unindent(12.f);
     ImGui::TextDisabled("Snaps to the best target in range/FOV and clicks");
@@ -3847,6 +4946,34 @@ static void DrawVisualsTab(const NyxPalette& p)
     NyxSection("LOCAL PLAYER", &p);
     NyxToggle("Circle", &g_cfg.espLocalCircle, p);
     NyxToggle("Highlight", &g_cfg.espHighlightLocal, p);
+
+    NyxSection("CV OBJECTS", &p);
+    NyxToggle("Bed ESP", &g_cfg.cvBedEsp, p);
+    NyxToggle("Chest / storage ESP", &g_cfg.cvStorageEsp, p);
+    NyxToggle("Item stack amount", &g_cfg.cvItemAmount, p);
+    NyxToggle("Health HUD (hp)", &g_cfg.cvHealthHud, p);
+
+    NyxSection("INTEL", &p);
+    NyxToggle("Pearl alert", &g_cfg.mxPearlAlert, p);
+    NyxToggle("Show affects", &g_cfg.mxShowAffects, p);
+    NyxToggle("Recall spy", &g_cfg.mxRecallSpy, p);
+    NyxToggle("Inventory ESP", &g_cfg.mxInventoryEsp, p);
+    NyxToggle("Counter panel", &g_cfg.mxCounter, p);
+    NyxToggle("Bed defense", &g_cfg.mxBedDefense, p);
+    NyxToggle("Bed alarm", &g_cfg.mxBedAlarm, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.mxBedAlarm);
+    NyxSliderFloat("Alarm radius##ba", &g_cfg.mxBedAlarmRadius, 5.f, 100.f, "%.0f st");
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    NyxToggle("Cycler notifier", &g_cfg.mxCyclerNotify, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.mxCyclerNotify);
+    NyxSliderFloat("Notify early##cy", &g_cfg.mxCyclerEarly, 0.5f, 10.f, "%.1f s");
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    ImGui::TextDisabled("Bed alarm marks your bed as the one closest to");
+    ImGui::TextDisabled("where you respawn; green BED marker = yours.");
 }
 
 static void DrawHitboxTab(const NyxPalette& p)
@@ -3876,6 +5003,20 @@ static void DrawHitboxTab(const NyxPalette& p)
     ImGui::TextDisabled("On each click: plants your character and");
     ImGui::TextDisabled("briefly expands the closest enemy's hitbox");
     ImGui::TextDisabled("parts for the swing window.");
+
+    NyxSection("CATVAPE WELDED BOX", &p);
+    NyxToggle("CatVape hitbox", &g_cfg.hitboxCv, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.hitboxCv);
+    NyxSliderFloat("Expand##cv", &g_cfg.hitboxCvExpand, 0.f, 14.4f, "%.1f st");
+    NyxSliderFloat("Size X##cv", &g_cfg.hitboxCvX, 0.f, 20.f, "%.1f st");
+    NyxSliderFloat("Size Y##cv", &g_cfg.hitboxCvY, 0.f, 20.f, "%.1f st");
+    NyxSliderFloat("Size Z##cv", &g_cfg.hitboxCvZ, 0.f, 20.f, "%.1f st");
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    ImGui::TextDisabled("Expand uses the (3+E/5, 6+E/5, 3+E/5) formula;");
+    ImGui::TextDisabled("dragging X/Y/Z off native 2x2x1 switches to");
+    ImGui::TextDisabled("direct per-axis sizes (minexe style).");
 }
 
 static void DrawMovementTab(const NyxPalette& p)
@@ -3885,6 +5026,8 @@ static void DrawMovementTab(const NyxPalette& p)
     ImGui::Indent(12.f);
     ImGui::BeginDisabled(!g_cfg.antiVoid);
     NyxSliderFloat("Dist##av", &g_cfg.antiVoidDist, 5.f, 200.f, "%.0f st");
+    const char* avModes[] = { "Teleport to peak", "Velocity rescue" };
+    NyxCombo("Mode##avm", &g_cfg.antiVoidMode, avModes, 2);
     ImGui::EndDisabled();
     ImGui::Unindent(12.f);
 
@@ -3918,6 +5061,76 @@ static void DrawMovementTab(const NyxPalette& p)
     ImGui::EndDisabled();
     ImGui::Unindent(12.f);
     NyxToggle("Anti-AFK", &g_cfg.antiAfk, p);
+
+    NyxSection("CV VELOCITY", &p);
+    NyxToggle("Velocity", &g_cfg.cvVelOn, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.cvVelOn);
+    NyxSliderFloat("Horizontal %##cvv", &g_cfg.cvVelH, 0.f, 100.f, "%.0f%%");
+    NyxSliderFloat("Vertical %##cvv", &g_cfg.cvVelV, 0.f, 100.f, "%.0f%%");
+    NyxSliderFloat("Chance %##cvv", &g_cfg.cvVelChance, 0.f, 100.f, "%.0f%%");
+    NyxToggle("Targeting", &g_cfg.cvVelTargeting, p);
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    ImGui::TextDisabled("Scales knockback-like velocity spikes.");
+
+    NyxSection("CV SPEED", &p);
+    NyxToggle("CV Speed", &g_cfg.cvSpeedOn, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.cvSpeedOn);
+    NyxSliderFloat("Speed##cvs", &g_cfg.cvSpeedVal, 16.f, 23.f, "%.0f");
+    NyxToggle("Damage boost##cvs", &g_cfg.cvSpeedBoost, p);
+    NyxToggle("Wall check##cvs", &g_cfg.cvSpeedWall, p);
+    NyxToggle("Auto jump##cvs", &g_cfg.cvSpeedAutoJump, p);
+    NyxToggle("Always jump##cvs", &g_cfg.cvSpeedAlwaysJump, p);
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+
+    NyxSection("CV FLY", &p);
+    NyxToggle("CV Fly", &g_cfg.cvFlyOn, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.cvFlyOn);
+    NyxSliderFloat("Fly speed##cvf", &g_cfg.cvFlySpeed, 5.f, 23.f, "%.0f");
+    NyxSliderFloat("Vertical##cvf", &g_cfg.cvFlyVert, 1.f, 150.f, "%.0f");
+    NyxToggle("Wall check##cvf", &g_cfg.cvFlyWall, p);
+    NyxToggle("TP down##cvf", &g_cfg.cvFlyTpDown, p);
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+
+    NyxSection("CV JUMPS", &p);
+    NyxToggle("High jump", &g_cfg.cvHighJumpOn, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.cvHighJumpOn);
+    const char* hjModes[] = { "Velocity", "CFrame", "Instant" };
+    NyxCombo("Mode##hj", &g_cfg.cvHighJumpMode, hjModes, 3);
+    NyxSliderFloat("Velocity##hj", &g_cfg.cvHighJumpVel, 1.f, 150.f, "%.0f");
+    NyxToggle("Auto disable##hj", &g_cfg.cvHighJumpAutoDisable, p);
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    NyxToggle("Long jump", &g_cfg.cvLongJumpOn, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.cvLongJumpOn);
+    const char* ljModes[] = { "Velocity", "CFrame" };
+    NyxCombo("Mode##lj", &g_cfg.cvLongJumpMode, ljModes, 2);
+    NyxSliderFloat("Speed##lj", &g_cfg.cvLongJumpSpeed, 1.f, 150.f, "%.0f");
+    NyxToggle("Auto disable##lj", &g_cfg.cvLongJumpAutoDisable, p);
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+
+    NyxSection("CV AUTOCLICKER", &p);
+    NyxToggle("Auto clicker", &g_cfg.cvAcOn, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.cvAcOn);
+    NyxSliderFloat("CPS min##ac", &g_cfg.cvAcCpsMin, 1.f, 9.f, "%.0f");
+    NyxSliderFloat("CPS max##ac", &g_cfg.cvAcCpsMax, 1.f, 9.f, "%.0f");
+    NyxToggle("Block placing##ac", &g_cfg.cvAcBlocks, p);
+    ImGui::BeginDisabled(!g_cfg.cvAcBlocks);
+    NyxSliderFloat("Block min##ac", &g_cfg.cvAcBlockMin, 1.f, 20.f, "%.0f");
+    NyxSliderFloat("Block max##ac", &g_cfg.cvAcBlockMax, 1.f, 20.f, "%.0f");
+    ImGui::EndDisabled();
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    ImGui::TextDisabled("LMB while held; RMB places blocks when enabled.");
 }
 
 static void DrawExploitsTab(const NyxPalette& p)
@@ -4350,6 +5563,76 @@ static void DrawGameTab(const NyxPalette& p)
     }
 }
 
+// ----------------------------------------------------------- minexe tab --
+static void DrawMinexeTab(const NyxPalette& p)
+{
+    NyxSection("BLATANT", &p);
+    NyxToggle("Fling", &g_cfg.mxFling, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.mxFling);
+    NyxSliderFloat("Spin power##fl", &g_cfg.mxFlingPower, 10.f, 500.f, "%.0f rad/s");
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    NyxToggle("Freecam", &g_cfg.mxFreecam, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.mxFreecam);
+    if (NyxKeyRow("Key##fc", "fc_key", &g_cfg.mxFreecamKey, VkName, p)) config::Save();
+    NyxCombo("Mode##fcm", &g_cfg.mxFreecamMode, kActModes, 3);
+    NyxSliderFloat("Speed##fc", &g_cfg.mxFreecamSpeed, 5.f, 300.f, "%.0f st/s");
+    ImGui::TextDisabled("WASD + Space/Ctrl; hold Shift to go slower.");
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    NyxToggle("Headless", &g_cfg.mxHeadless, p);
+    NyxToggle("Auto collect (E)", &g_cfg.mxAutoCollect, p);
+    ImGui::TextDisabled("Presses E near metals / bees / stars.");
+    {
+        ImGui::TextUnformatted("Spectate");
+        const char* preview = "Off";
+        if (g_cfg.mxSpectate >= 0 && g_cfg.mxSpectate < (int)g_players.size())
+            preview = g_players[g_cfg.mxSpectate].name.c_str();
+        if (ImGui::BeginCombo("##spect", preview))
+        {
+            if (ImGui::Selectable("Off", g_cfg.mxSpectate < 0)) g_cfg.mxSpectate = -1;
+            for (int i = 0; i < (int)g_players.size() && i < 24; i++)
+            {
+                if (g_players[i].isNpc) continue;
+                if (ImGui::Selectable(g_players[i].name.c_str(), g_cfg.mxSpectate == i))
+                    g_cfg.mxSpectate = i;
+            }
+            ImGui::EndCombo();
+        }
+        if (!g_mem.IsAttached())
+            ImGui::TextDisabled("attach to Roblox to list players");
+    }
+
+    NyxSection("WORLD", &p);
+    NyxToggle("No fog", &g_cfg.mxNoFog, p);
+    NyxToggle("Brightness", &g_cfg.mxBrightnessOn, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.mxBrightnessOn);
+    NyxSliderFloat("Amount##br", &g_cfg.mxBrightness, 0.f, 10.f, "%.1f");
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+    NyxToggle("Exposure", &g_cfg.mxExposureOn, p);
+    ImGui::Indent(12.f);
+    ImGui::BeginDisabled(!g_cfg.mxExposureOn);
+    NyxSliderFloat("Amount##ex", &g_cfg.mxExposure, -5.f, 5.f, "%.1f");
+    ImGui::EndDisabled();
+    ImGui::Unindent(12.f);
+
+    NyxSection("OVERLAY", &p);
+    NyxToggle("Info bar", &g_cfg.mxInfoBar, p);
+    ImGui::TextDisabled("FPS + session time + name while menu is open.");
+    NyxToggle("Hide console", &g_cfg.mxHideConsole, p);
+    NyxToggle("Menu at refresh rate", &g_cfg.mxMenuRefresh, p);
+    {
+        float fps = (float)g_cfg.mxOverlayFps;
+        if (NyxSliderFloat("Overlay FPS##mx", &fps, 30.f, 500.f, "%.0f"))
+            g_cfg.mxOverlayFps = (int)fps;
+    }
+    ImGui::TextDisabled("Frame cap while the menu is closed.");
+}
+
 static void DrawKeybindsTab(const NyxPalette& p)
 {
     NyxSection("COMBAT BINDS", &p);
@@ -4426,12 +5709,12 @@ static void DrawConfigTab(const NyxPalette& p)
     NyxSection("APPEARANCE", &p);
     {
         static const char* themeNames[] = {
-            "Midnight", "Incognito", "Neon", "Light", "Vape", "Nyx", "Cherry", "Ocean"
+            "Midnight", "Incognito", "Neon", "Light", "Vape", "Nyx", "Cherry", "Ocean", "Matcha"
         };
         ImGui::TextUnformatted("Theme");
         float avail = ImGui::GetContentRegionAvail().x;
         float bw = (avail - ImGui::GetStyle().ItemSpacing.x * 3.f) / 4.f;
-        for (int i = 0; i < 8; ++i)
+        for (int i = 0; i < 9; ++i)
         {
             NyxPalette tp = GetPalette(i);
             ImGui::PushStyleColor(ImGuiCol_Button, tp.bg2);
@@ -4766,8 +6049,8 @@ static void DrawMenu(const NyxPalette& p)
     // ── sidebar ──
     static int s_tab = 0;
     static const char* kTabs[] = { "Aimbot", "Exploits", "Visuals", "Crosshair", "Hitbox",
-                                   "Movement", "Players", "Game", "Keybinds", "Config" };
-    constexpr int kNumTabs = 10;
+                                   "Movement", "Players", "Game", "Keybinds", "Minexe", "Config" };
+    constexpr int kNumTabs = 11;
     ImGui::SetCursorScreenPos({ wp.x, wp.y + titleH });
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { 12.f, 12.f });
     ImGui::PushStyleColor(ImGuiCol_ChildBg, p.sidebar);
@@ -4848,7 +6131,8 @@ static void DrawMenu(const NyxPalette& p)
     runTab(6, "PLAYERS", DrawPlayersTab);
     runTab(7, "GAME", DrawGameTab);
     runTab(8, "KEYBINDS", DrawKeybindsTab);
-    runTab(9, "CONFIG", DrawConfigTab);
+    runTab(9, "MINEXE", DrawMinexeTab);
+    runTab(10, "CONFIG", DrawConfigTab);
     ImGui::EndChild();
     ImGui::PopStyleVar(); // content WindowPadding
 
@@ -5000,6 +6284,17 @@ void Overlay::Run()
             SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         }
 
+        // minexe 'Hide console' - resets to visible every launch
+        {
+            static bool consoleHidden = false;
+            if (g_cfg.mxHideConsole != consoleHidden)
+            {
+                consoleHidden = g_cfg.mxHideConsole;
+                if (HWND cw = GetConsoleWindow())
+                    ShowWindow(cw, consoleHidden ? SW_HIDE : SW_SHOW);
+            }
+        }
+
         bool focused = GameFocused();
 
         bool justRebound = g_nyxJustRebound;
@@ -5123,6 +6418,12 @@ void Overlay::Run()
             g_npcs.clear();
             g_objEsp.clear();
             g_itemDrops.clear();
+            g_beds.clear();
+            g_bedDef.clear();
+            g_genEta.clear();
+            g_myBed = 0;
+            g_alarmChar = 0;
+            g_litOrig.cap = false;
             g_localHrpAddr = 0;
             g_hitboxActive = false;
             g_killauraActive = false;
@@ -5143,16 +6444,28 @@ void Overlay::Run()
             if (!g_cfg.menuVisible)
             {
                 RunKillaura();
+                RunAutoClicker();
                 if (!g_killauraActive) RunAimbot();
                 RunHitfix();
                 RunTrigger();
             }
             RunMovement();
+            RunCvMove();
             RunAntiAfk();
             RunAntiVoid();
+            RunCvVelocity();
             RunExploits();
             RunPlayerActions();
             RunGameFeatures();
+            // minexe-parity features
+            ApplyWorldVisuals();
+            RunFling();
+            RunFreecam();
+            RunHeadless();
+            RunAutoCollect();
+            RunBedAlarm();
+            RunCyclerNotify();
+            RunSpectate();
 
             // capture local root velocity - crosshair dynamic effects
             // (gap/thickness/color) scale off this each frame
@@ -5199,6 +6512,7 @@ void Overlay::Run()
         {
             DrawEsp(bg); DrawObjEsp(bg); DrawHitboxEsp(bg); DrawSkeletonEsp(bg);
             DrawValexEsp(bg); DrawLocalEsp(bg); DrawRadar(bg);
+            DrawIntel(bg); DrawMxCounter(bg);
         }
 
         if (g_cfg.hudEnabled)
@@ -5218,6 +6532,7 @@ void Overlay::Run()
                 bg->AddText({ x, y }, IM_COL32(200, 200, 215, 255), cbuf);
             }
             DrawNotifications(bg);
+            DrawCvHealth(bg);
             DrawWatermark(pal);
             DrawKeybindList(pal);
             if (g_cfg.aimbotEnabled && g_cfg.aimbotDrawFov && g_cfg.aimbotUseFov)
@@ -5237,6 +6552,7 @@ void Overlay::Run()
         }
 
         DrawMenu(CurrentPalette());
+        DrawInfoBar(bg);
 
         ImGui::Render();
         const float clear[4] = { 0.f, 0.f, 0.f, 0.f };
@@ -5244,7 +6560,20 @@ void Overlay::Run()
         ctx->ClearRenderTargetView(rtv, clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         swapChain->Present(g_cfg.vsync ? 1 : 0, 0);
-        Sleep(1);
+
+        // minexe 'Overlay FPS': cap while the menu is closed; 'Menu at
+        // refresh rate' leaves it uncapped while the menu is open
+        double capMs = (g_cfg.menuVisible && g_cfg.mxMenuRefresh)
+            ? 0.0 : 1000.0 / std::clamp(g_cfg.mxOverlayFps, 30, 500);
+        if (capMs > 0.0)
+        {
+            static auto lastPresent = std::chrono::steady_clock::now();
+            auto nowT = std::chrono::steady_clock::now();
+            double el = std::chrono::duration<double, std::milli>(nowT - lastPresent).count();
+            if (el < capMs) Sleep((DWORD)(capMs - el));
+            lastPresent = std::chrono::steady_clock::now();
+        }
+        else Sleep(1);
 
         if (!focused && !g_cfg.menuVisible && !g_mem.IsAttached()) Sleep(8);
     }

@@ -166,6 +166,25 @@ inline NyxPalette NyxPalette_Ocean() {
         {0.08f,0.14f,0.20f,1.f},
     };
 }
+// minexe 'Matcha' - cream base, matcha green accent
+inline NyxPalette NyxPalette_Matcha() {
+    return {
+        /*bg*/       {0.92f,0.94f,0.88f,1.f},  // cream
+        /*bg2*/      {0.86f,0.89f,0.80f,1.f},
+        /*bg3*/      {0.80f,0.84f,0.73f,1.f},
+        /*accent*/   {0.45f,0.63f,0.33f,1.f},  // matcha green
+        /*accentHov*/{0.52f,0.71f,0.40f,1.f},
+        /*accentAct*/{0.36f,0.53f,0.26f,1.f},
+        /*text*/     {0.16f,0.20f,0.14f,1.f},
+        /*textDim*/  {0.42f,0.47f,0.38f,1.f},
+        /*border*/   {0.70f,0.74f,0.62f,1.f},
+        /*green*/    {0.30f,0.65f,0.30f,1.f},
+        /*red*/      {0.85f,0.30f,0.25f,1.f},
+        /*yellow*/   {0.80f,0.62f,0.10f,1.f},
+        /*header*/   {0.82f,0.86f,0.75f,1.f},
+        /*headerHov*/{0.76f,0.81f,0.68f,1.f},
+    };
+}
 
 inline NyxPalette GetPalette(int theme) {
     switch (theme) {
@@ -178,6 +197,7 @@ inline NyxPalette GetPalette(int theme) {
         case 5: return NyxPalette_Nyx();
         case 6: return NyxPalette_Cherry();
         case 7: return NyxPalette_Ocean();
+        case 8: return NyxPalette_Matcha();
     }
 }
 

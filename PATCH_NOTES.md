@@ -1,5 +1,17 @@
 # NYX External — Patch Notes
 
+## v57 — CatVape + MINEXE feature parity pack
+- **Killaura (CatVape algorithm + MINEXE options):** swing-range detection → nearest-first sort → max-angle facing cone → wall check → max-targets cap; CPS two-slider (min/max); new options — target mode (Distance/Health), air hit chance, swing mode (Normal/Swing only/No swing), require left mouse, face target, limit to items (sword-only), target NPCs.
+- **CV movement suite:** Velocity (H%/V%/chance/targeting), Speed (CFrame move, damage boost, wall check, auto/always jump), Fly (oscillating-mass trick + TP-down + wall check + vertical), High Jump (Velocity/CFrame/Instant + auto-disable), Long Jump (Velocity/CFrame + auto-disable), AutoClicker (LMB CPS + RMB block-placing CPS), anti-void Velocity rescue mode.
+- **Hitbox:** CatVape welded-box `(3+E/5, 6+E/5, 3+E/5)` expand formula; MINEXE per-axis X/Y/Z sizes (native 2×2×1 — dragging any axis off native switches to direct sizes).
+- **ESP additions:** Bed ESP (Blanket-child detection, green = yours), chest/storage ESP, generator tier labels (GEN T#), item-drop stack counts, health HUD (`hp ❤`), new object ESP icons (satellite, wren coin, chicken egg, ore nodes by type, resource drill).
+- **Intel (MINEXE-style):** bed defense block icons + DEF count above each bed, pearl alert above telepearl holders, status-affect tags above boxes, recall spy (`RECALLING n.ns`), inventory-lite (armor + held tool beside box), counter panel (orbs/bees/stars/metals/gens/beds), bed alarm toast when an enemy nears your bed (your bed = nearest to your respawn), cycler notifier (toast before gen drops, attribute-driven when present).
+- **Blatant (MINEXE-style):** fling (spin your root into nearest enemy at set rad/s), freecam (WASD+Space/Ctrl, Shift = slower, character frozen), headless (shrink own head), auto-collect (presses E near metals/bees/stars), spectate (camera parks behind selected player).
+- **World visuals:** no fog, brightness, exposure (Lighting writes; originals captured once and restored).
+- **Overlay/app:** info bar (FPS + session + Roblox name while menu open), hide console, overlay FPS cap while menu closed, menu-at-refresh-rate mode; streamproof was already supported.
+- **UI:** new "Minexe" sidebar tab (Blatant / World / Overlay sections); new "Matcha" theme (cream + matcha green); CatVape options merged into existing tabs.
+- Note: MINEXE's Hybrid-only features (native SwordHit firing, constant patching for break/place range & no-slowdown) need an injected payload — architecture is mapped for a future injector subsystem.
+
 ## v56 — Valex feature pack (9 → 10 tabs, ~120 documented settings)
 - New tabs: **Exploits** (kill-all TP loop, unfair, mass TP, CTRL+click TP, high-TP loop, noclip, infinite jump, float, anti-fling, cframe speed, auto strafe, hip height, anti-aim), **Crosshair** (type/size/gap/rotation/outline/shadow/gradient/pulsate/spin/rainbow), **Players** (per-player TP / spectate / orbit / hump / head-top + whitelist/blacklist marks), **Game** (coords HUD, custom FOV, VSync, watermark color, place-id detection + per-place auto-load + favorites, anti-cheat heuristic scan, instance explorer with teleport, kill Roblox).
 - Aimbot: sticky aim, aim-part select (head/upper torso/root/closest), min-distance + invisible + forcefield filters, shake amplitude, sine/arc paths, curve easing, stabilization + speed-stab + DPI-restrictor caps, drop compensation, camera-method fallback warning.

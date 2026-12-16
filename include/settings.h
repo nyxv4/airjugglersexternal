@@ -231,6 +231,112 @@ struct Settings
     // player list (whitelist=skip in combat, blacklist=priority mark)
     float orbitSpeed = 4.f;
     std::string autoload;             // config name to auto-load at boot
+
+    // ---------------- catvape parity additions ----------------
+    // killaura: ported to the leaked CatV5 algorithm (games/universal.lua)
+    float kaSwingRange = 13.f;   // studs (1-30) - detection radius
+    float kaAttackRange = 13.f;  // studs (1-30) - click range
+    float kaMaxAngle = 90.f;     // facing cone degrees (1-360)
+    int   kaMaxTargets = 10;     // candidate cap (1-10)
+    float kaCpsMin = 12.f;       // attacks/sec two-slider (1-20)
+    float kaCpsMax = 12.f;
+    bool  kaRequireMouse = false; // Require mouse down
+    bool  kaFaceTarget = false;   // rotate own root toward target[1]
+
+    // velocity / anti-knockback (bedwars Velocity: hooks applyKnockback
+    // there - here it scales anomalous velocity by the same % values)
+    bool  cvVelOn = false;
+    float cvVelH = 0.f;          // horizontal % kept (0-100)
+    float cvVelV = 0.f;          // vertical % kept (0-100)
+    float cvVelChance = 100.f;   // % roll per knockback event
+    bool  cvVelTargeting = false; // only when an enemy is within 50 st
+
+    // speed (bedwars Speed, CFrame mode)
+    bool  cvSpeedOn = false;
+    float cvSpeedVal = 23.f;     // 1-23 studs
+    bool  cvSpeedWall = true;
+    bool  cvSpeedBoost = true;   // damage boost
+    bool  cvSpeedAutoJump = false;
+    bool  cvSpeedAlwaysJump = false;
+
+    // fly (bedwars Fly)
+    bool  cvFlyOn = false;
+    float cvFlySpeed = 23.f;     // 1-23
+    float cvFlyVert = 50.f;      // 1-150
+    bool  cvFlyWall = true;
+    bool  cvFlyTpDown = true;
+
+    // jumps (universal catvape)
+    bool  cvHighJumpOn = false;
+    int   cvHighJumpMode = 0;    // 0 Velocity 1 CFrame 2 Instant
+    float cvHighJumpVel = 50.f;  // 1-150
+    bool  cvHighJumpAutoDisable = true;
+    bool  cvLongJumpOn = false;
+    int   cvLongJumpMode = 0;    // 0 Velocity 1 CFrame
+    float cvLongJumpSpeed = 50.f;// 1-150
+    bool  cvLongJumpAutoDisable = true;
+
+    // auto clicker (bedwars AutoClicker)
+    bool  cvAcOn = false;
+    float cvAcCpsMin = 7.f, cvAcCpsMax = 7.f;       // 1-9
+    bool  cvAcBlocks = true;                        // place blocks (RMB)
+    float cvAcBlockMin = 12.f, cvAcBlockMax = 12.f; // 1-20
+
+    int   antiVoidMode = 0;      // 0 = teleport to peak, 1 = velocity (vel.y=100)
+    bool  cvHealthHud = false;   // centered health readout (catvape Health)
+
+    // esp additions
+    bool  cvBedEsp = false;      // beds (models containing a Blanket part)
+    bool  cvStorageEsp = false;  // chests
+    bool  cvItemAmount = true;   // "x{Amount}" suffix on item drops
+
+    // hitboxes: catvape 'Player' formula - welded box (3+E/5,6+E/5,3+E/5)
+    bool  hitboxCv = false;
+    float hitboxCvExpand = 14.4f; // 0-14.4 studs
+
+    // ---------------- minexe parity additions ----------------
+    // killaura extras (minexe KillAura module)
+    int   kaTargetMode = 0;        // 0 Distance (nearest), 1 Health (lowest)
+    float kaAirHitChance = 100.f;  // % chance to hit airborne targets
+    int   kaSwingMode = 0;         // 0 normal, 1 swing only, 2 no swing (aim only)
+    bool  kaLimitToItems = true;   // only swing while holding a sword
+    bool  kaTargetNpcs = false;    // include g_npcs candidates
+    float hitboxCvX = 2.f, hitboxCvY = 2.f, hitboxCvZ = 1.f; // minexe native sizes 2x2x1
+
+    // overlay/app (minexe Settings tab) - streamproof already exists as g_cfg.streamproof
+    bool  mxHideConsole = false;   // hide our console window (reset each launch)
+    bool  mxInfoBar = false;       // top bar: fps + session time + roblox name
+    int   mxOverlayFps = 144;      // overlay fps cap while menu closed (30-500)
+    bool  mxMenuRefresh = true;    // menu runs at refresh rate while open
+
+    // intel (minexe Intel tab)
+    bool  mxBedAlarm = false;      // toast when enemy nears YOUR bed
+    float mxBedAlarmRadius = 30.f;
+    bool  mxPearlAlert = false;    // icon above enemies holding a telepearl
+    bool  mxShowAffects = false;   // status-effect icons above enemies
+    bool  mxRecallSpy = false;     // "Recalling" label above recalling players
+    bool  mxCounter = false;       // counts of scanned esp objects in a panel
+    bool  mxBedDefense = false;    // defense blocks + count above beds
+    bool  mxInventoryEsp = false;  // enemy armor + held item beside box
+    bool  mxCyclerNotify = false;  // toast N sec before gen drop
+    float mxCyclerEarly = 2.f;
+
+    // blatant (minexe Blatant tab)
+    bool  mxFling = false;         // spin root into nearest enemy
+    float mxFlingPower = 150.f;    // spin rad/s while flinging
+    bool  mxFreecam = false;
+    int   mxFreecamKey = 0; int mxFreecamMode = 0;
+    float mxFreecamSpeed = 60.f;
+    bool  mxHeadless = false;      // shrink own head to 0
+    bool  mxAutoCollect = false;   // press E near prompt objects
+    int   mxSpectate = -1;         // player index to spectate (-1 off)
+
+    // world visuals (minexe World section)
+    bool  mxNoFog = false;
+    bool  mxBrightnessOn = false; float mxBrightness = 1.f;
+    bool  mxExposureOn = false;   float mxExposure = 0.f;
+    bool  mxViewmodel = false;
+    float mxVmForward = 0.f, mxVmRight = 0.f, mxVmUp = 0.f; // tool grip offsets
 };
 
 extern Settings g_cfg;
