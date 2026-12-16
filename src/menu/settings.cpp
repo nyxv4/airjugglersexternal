@@ -563,6 +563,7 @@ bool config::Load(const char* path)
     g_cfg.mxVmForward = toFloat(get("mx_vm_fwd", "0"), 0.f);
     g_cfg.mxVmRight = toFloat(get("mx_vm_right", "0"), 0.f);
     g_cfg.mxVmUp = toFloat(get("mx_vm_up", "0"), 0.f);
+    g_cfg.mxHybrid = get("mx_hybrid", "0") == "1";
     return true;
 }
 
@@ -919,5 +920,6 @@ bool config::Save(const char* path)
     f << "mx_vm_fwd=" << g_cfg.mxVmForward << "\n";
     f << "mx_vm_right=" << g_cfg.mxVmRight << "\n";
     f << "mx_vm_up=" << g_cfg.mxVmUp << "\n";
+    f << "mx_hybrid=" << g_cfg.mxHybrid << "\n";
     return f.good();
 }

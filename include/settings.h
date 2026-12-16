@@ -337,6 +337,7 @@ struct Settings
     bool  mxExposureOn = false;   float mxExposure = 0.f;
     bool  mxViewmodel = false;
     float mxVmForward = 0.f, mxVmRight = 0.f, mxVmUp = 0.f; // tool grip offsets
+    bool  mxHybrid = false;        // inject the in-process payload (minexe 'Hybrid Mode')
 };
 
 extern Settings g_cfg;

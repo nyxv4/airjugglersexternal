@@ -24,6 +24,7 @@
 #include "backends/imgui_impl_win32.h"
 #include "backends/imgui_impl_dx11.h"
 #include "memory.h"
+#include "hybrid.h"
 #include "offsets.h"
 #include "sdk.h"
 #include "settings.h"
@@ -4525,7 +4526,8 @@ static void DrawWatermark(const NyxPalette& p)
         { msBuf, dim }, { "  |  ", dim },
         { "AIMBOT ", dim }, { aimOn ? "ON" : "OFF", aimOn ? grn : dim }, { "  |  ", dim },
         { "HITBOX ", dim }, { hbxOn ? "ON" : "OFF", hbxOn ? grn : dim }, { "  |  ", dim },
-        { "KA ", dim }, { kaOn ? "ON" : "OFF", kaOn ? grn : dim },
+        { "KA ", dim }, { kaOn ? "ON" : "OFF", kaOn ? grn : dim }, { "  |  ", dim },
+        { "HYBRID ", dim }, { hybrid::Active() ? "ON" : "OFF", hybrid::Active() ? grn : dim },
     };
     const float lh = ImGui::GetTextLineHeight();
     float tw = 0.f;
@@ -5621,6 +5623,9 @@ static void DrawMinexeTab(const NyxPalette& p)
     ImGui::Unindent(12.f);
 
     NyxSection("OVERLAY", &p);
+    NyxToggle("Hybrid mode", &g_cfg.mxHybrid, p);
+    ImGui::TextDisabled("Maps NyxInternal.dll into Roblox (manual map).");
+    ImGui::TextDisabled("%s", hybrid::Active() ? "payload: ACTIVE" : "payload: not running");
     NyxToggle("Info bar", &g_cfg.mxInfoBar, p);
     ImGui::TextDisabled("FPS + session time + name while menu is open.");
     NyxToggle("Hide console", &g_cfg.mxHideConsole, p);
@@ -6295,6 +6300,23 @@ void Overlay::Run()
             }
         }
 
+        // minexe 'Hybrid Mode': keep the in-process payload injected while
+        // enabled; Active() watches its heartbeat on the shared channel
+        {
+            static DWORD hybridAt = 0;
+            static bool hybridSeen = false;
+            if (g_cfg.mxHybrid && g_mem.IsAttached() && !hybrid::Active() &&
+                GetTickCount() - hybridAt > 8000)
+            {
+                hybridAt = GetTickCount();
+                if (hybrid::Inject())
+                    Log("[nyx] hybrid payload mapped");
+            }
+            bool hyb = hybrid::Active();
+            if (hyb && !hybridSeen) { hybridSeen = true; Notify("hybrid mode active"); }
+            if (!hyb) hybridSeen = false;
+        }
+
         bool focused = GameFocused();
 
         bool justRebound = g_nyxJustRebound;
@@ -6424,6 +6446,7 @@ void Overlay::Run()
             g_myBed = 0;
             g_alarmChar = 0;
             g_litOrig.cap = false;
+            hybrid::Detach();
             g_localHrpAddr = 0;
             g_hitboxActive = false;
             g_killauraActive = false;
@@ -6580,6 +6603,7 @@ void Overlay::Run()
 
     RestoreHitboxBursts();
     RestoreHitboxes();
+    hybrid::Detach();
     g_mem.Detach();
 }
 

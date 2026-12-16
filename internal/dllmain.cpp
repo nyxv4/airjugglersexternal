@@ -8,6 +8,7 @@
 #include <cstdarg>
 #include <process.h>
 #include "offsets.h"
+#include "hybrid_proto.h"
 
 #define OFF(cls, field) offsets::Get(cls, field)
 
@@ -208,6 +209,38 @@ static std::vector<std::pair<std::string, std::string>> GetAttributes(uintptr_t 
 struct World { uintptr_t dm = 0, ws = 0, players = 0, localPlayer = 0; };
 static World g_w;
 
+// ---------- hybrid channel (external posts jobs, we run them in-process) --
+static HybridShared* g_shared = nullptr;
+
+static bool CreateChannel()
+{
+    HANDLE m = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE,
+                                  0, sizeof(HybridShared), NYX_HYBRID_MAP);
+    if (!m) return false;
+    g_shared = (HybridShared*)MapViewOfFile(m, FILE_MAP_ALL_ACCESS, 0, 0, sizeof(HybridShared));
+    if (!g_shared) return false;
+    memset(g_shared, 0, sizeof(HybridShared));
+    g_shared->magic = kHybridMagic;
+    g_shared->payloadVer = kHybridPayloadVer;
+    return true;
+}
+
+static void ExecJob(HybridJob& j)
+{
+    __try {
+        switch (j.op)
+        {
+        case kOpPing: j.result = 0x600D; break;
+        case kOpWriteF32: *(float*)j.a1 = (float)j.f1; j.result = 1; break;
+        case kOpWriteF64: *(double*)j.a1 = j.f1; j.result = 1; break;
+        case kOpWritePtr: *(uintptr_t*)j.a1 = j.a2; j.result = 1; break;
+        case kOpWriteU8: *(uint8_t*)j.a1 = (uint8_t)j.a2; j.result = 1; break;
+        case kOpReadF64: { double v = *(double*)j.a1; memcpy(&j.result, &v, 8); } break;
+        default: j.result = 0; break;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) { j.result = (uintptr_t)-1; }
+}
+
 static bool Resolve()
 {
     uintptr_t ve = RdSafe<uintptr_t>(Base() + OFF("VisualEngine", "Pointer"));
@@ -240,11 +273,33 @@ static unsigned __stdcall Main(LPVOID)
         (unsigned long long)g_w.dm, (unsigned long long)g_w.ws,
         (unsigned long long)g_w.players, (unsigned long long)g_w.localPlayer);
 
-    // proof loop: dump players + kit attributes every 3s
+    // hybrid channel: the external exe maps 'Local\NyxHybrid', posts jobs
+    // into slots, and we execute them in-process (mem writes now, Luau
+    // calls once the scanner lands)
+    if (CreateChannel()) Log("[nyx-int] hybrid channel up (ver=%ld)", (long)kHybridPayloadVer);
+    else Log("[nyx-int] hybrid channel FAILED err=%lu", GetLastError());
+
+    // main loop: heartbeat + job pump every tick, player dump every 3s
     bool attrDumped = false;
+    DWORD dumpAt = 0;
     while (true)
     {
-        Sleep(3000);
+        if (g_shared)
+        {
+            InterlockedIncrement(&g_shared->alive);
+            for (auto& j : g_shared->jobs)
+                if (j.state == kJobPending &&
+                    InterlockedCompareExchange(&j.state, kJobWorking, kJobPending) == kJobPending)
+                {
+                    ExecJob(j);
+                    InterlockedExchange(&j.state, kJobDone);
+                }
+        }
+        Sleep(1);
+
+        DWORD now = GetTickCount();
+        if (now < dumpAt) continue;
+        dumpAt = now + 3000;
         if (!g_w.players) { Resolve(); continue; }
 
         auto kids = Children(g_w.players);

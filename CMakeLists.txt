@@ -8,10 +8,13 @@ add_executable(NyxExternal WIN32
     src/main.cpp
     src/core/memory.cpp
     src/core/http.cpp
+    src/core/hybrid.cpp
     src/game/offsets.cpp
     src/game/sdk.cpp
     src/menu/settings.cpp
     src/render/overlay.cpp
+    internal/manualmap.cpp
+    internal/payload.rc
     ext/imgui/imgui.cpp
     ext/imgui/imgui_draw.cpp
     ext/imgui/imgui_tables.cpp

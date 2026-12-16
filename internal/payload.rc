@@ -1,0 +1,4 @@
+// embeds the hybrid payload so the exe stays self-contained (like minexe's
+// encrypted payload section) - extracted to <exe dir>\NyxInternal.dll on use
+#include <winres.h>
+NYX_INTERNAL_DLL RCDATA "..\\internal\\build\\NyxInternal.dll"
