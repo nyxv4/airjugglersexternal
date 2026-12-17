@@ -30,6 +30,8 @@
 #include "settings.h"
 #include "ui_theme.h"
 #include "ui_widgets.h"
+#include "ui_panels.h"
+#include "ui_bind_panel.h"
 #include <dwmapi.h>
 #include <algorithm>
 #include <atomic>
@@ -4489,6 +4491,7 @@ static void DrawInfoBar(ImDrawList* dl)
 static NyxPalette CurrentPalette()
 {
     NyxPalette pal = GetPalette(g_cfg.uiTheme);
+    nyx::ui::ApplyColors(pal, g_cfg.uiColors);
     if (g_cfg.accentOverride)
     {
         pal.accent = { g_cfg.accent[0], g_cfg.accent[1], g_cfg.accent[2], 1.f };
@@ -4553,10 +4556,11 @@ static void DrawWatermark(const NyxPalette& p)
 
 static void DrawKeybindList(const NyxPalette& p)
 {
-    if (!g_cfg.hudEnabled || !g_cfg.keybindList || g_cfg.menuVisible) return;
+    if (!g_cfg.hudEnabled || !g_cfg.keybindList) return;
+    if (g_cfg.menuVisible && g_cfg.keybindLocked) return;
 
-    struct Row { const char* name; int vk; const char* mode; bool active; bool show; };
-    Row rows[] = {
+    static nyx::ui::BindPanel panel;
+    const nyx::ui::Shortcut rows[] = {
         { "Aimbot", g_cfg.aimbotKey, kActModes[g_cfg.aimbotMode], g_aimbotActive, g_cfg.aimbotEnabled },
         { "Killaura", g_cfg.killauraKey, kActModes[g_cfg.killauraMode], g_killauraActive, g_cfg.killauraEnabled },
         { "Hitbox", g_cfg.hitboxKey, kActModes[g_cfg.hitboxMode], g_hitboxActive, g_cfg.hitboxEnabled },
@@ -4564,46 +4568,10 @@ static void DrawKeybindList(const NyxPalette& p)
         { "Fly",    g_cfg.flyKey,    "Hold", g_cfg.flyOn && key_down(g_cfg.flyKey), g_cfg.flyOn },
         { "Spin",   g_cfg.spinKey,   "Hold", g_cfg.spinOn && key_down(g_cfg.spinKey), g_cfg.spinOn },
         { "Float",  g_cfg.floatKey,  g_cfg.floatKeyMode == 1 ? "Toggle" : "Hold", g_cfg.floatOn && key_down(g_cfg.floatKey), g_cfg.floatOn },
-        { "Menu",   g_cfg.menuKey,   "Toggle", false, true },
+        { "Menu", g_cfg.menuKey, "Toggle", g_cfg.menuVisible, true },
     };
-    char texts[8][64];
-    int n = 0;
-    float maxW = 0.f;
-    for (auto& r : rows)
-    {
-        if (!r.show) continue;
-        std::snprintf(texts[n], sizeof(texts[n]), "%s [%s] %s", r.name, VkName(r.vk), r.mode);
-        maxW = std::max(maxW, ImGui::CalcTextSize(texts[n]).x);
-        ++n;
-    }
-    if (n == 0) return;
-
-    const float lh = ImGui::GetTextLineHeight();
-    const float padX = 12.f;
-    const float rowH = std::max(22.f, lh + 5.f), gap = 3.f;
-    float bw = maxW + padX * 2.f + 16.f;
-    float bh = n * rowH + (n - 1) * gap + 16.f;
-    float bx = 10.f, by = 10.f;
-
-    ImDrawList* dl = ImGui::GetBackgroundDrawList();
-    ImVec4 bgc = p.bg2; bgc.w = 0.85f;
-    dl->AddRectFilled({ bx, by }, { bx + bw, by + bh }, ImGui::ColorConvertFloat4ToU32(bgc), 7.f);
-    dl->AddRect({ bx, by }, { bx + bw, by + bh }, ImGui::ColorConvertFloat4ToU32(p.border), 7.f, 0, 1.f);
-
-    ImU32 dim = ImGui::ColorConvertFloat4ToU32(p.textDim);
-    ImU32 pri = ImGui::ColorConvertFloat4ToU32(p.text);
-    ImU32 acc = ImGui::ColorConvertFloat4ToU32(p.accent);
-    float ty = by + 8.f;
-    int idx = 0;
-    for (auto& r : rows)
-    {
-        if (!r.show) continue;
-        float cy = ty + rowH * 0.5f;
-        dl->AddCircleFilled({ bx + padX + 3.f, cy }, 3.5f, r.active ? acc : dim);
-        dl->AddText({ bx + padX + 14.f, ty + (rowH - lh) * 0.5f }, r.active ? pri : dim, texts[idx]);
-        ty += rowH + gap;
-        ++idx;
-    }
+    panel.Draw(p, rows, VkName, g_cfg.menuVisible, g_cfg.keybindActiveOnly,
+               g_cfg.keybindLocked, g_cfg.keybindX, g_cfg.keybindY);
 }
 
 // ----------------------------------------------------------------- menu ---
@@ -5688,6 +5656,8 @@ static void DrawKeybindsTab(const NyxPalette& p)
     }
 }
 
+static nyx::ui::Changelog s_changes;
+
 static void DrawConfigTab(const NyxPalette& p)
 {
     static char s_msg[160] = {};
@@ -5699,7 +5669,18 @@ static void DrawConfigTab(const NyxPalette& p)
         s_msgErr = err;
     };
 
-    // ── on-screen HUD first: this is the stuff drawn over the game ──
+    NyxSection("MENU", &p);
+    if (NyxMatches("View changelog") && NyxButton("View changelog"))
+    {
+        g_nyxSearch[0] = 0;
+        s_changes.Show();
+    }
+    NyxToggle("Animations", &g_cfg.uiAnimations, p);
+    ImGui::BeginDisabled(!g_cfg.uiAnimations);
+    NyxToggle("Fade animation", &g_cfg.uiFade, p);
+    NyxToggle("Particles", &g_cfg.uiParticles, p);
+    ImGui::EndDisabled();
+
     NyxSection("ON-SCREEN HUD", &p);
     NyxToggle("Show HUD on screen", &g_cfg.hudEnabled, p);
     ImGui::TextDisabled("Master switch for the watermark, keybind list,");
@@ -5707,7 +5688,16 @@ static void DrawConfigTab(const NyxPalette& p)
     ImGui::Indent(12.f);
     ImGui::BeginDisabled(!g_cfg.hudEnabled);
     NyxToggle("Watermark (top-right)", &g_cfg.watermark, p);
-    NyxToggle("Keybind list (top-left)", &g_cfg.keybindList, p);
+    NyxSection("BINDS", &p);
+    NyxToggle("Show keybind list", &g_cfg.keybindList, p);
+    ImGui::BeginDisabled(!g_cfg.keybindList);
+    NyxToggle("Show active binds only", &g_cfg.keybindActiveOnly, p);
+    NyxToggle("Lock position", &g_cfg.keybindLocked, p);
+    if (NyxMatches("Reset panel position") && NyxButton("Reset panel position"))
+        g_cfg.keybindX = g_cfg.keybindY = 0.f;
+    if (!g_cfg.keybindLocked)
+        ImGui::TextWrapped("Drag the Keybinds header, then click Lock. Save config to keep your layout.");
+    ImGui::EndDisabled();
     ImGui::EndDisabled();
     ImGui::Unindent(12.f);
 
@@ -5718,8 +5708,13 @@ static void DrawConfigTab(const NyxPalette& p)
         };
         ImGui::TextUnformatted("Theme");
         float avail = ImGui::GetContentRegionAvail().x;
-        float bw = (avail - ImGui::GetStyle().ItemSpacing.x * 3.f) / 4.f;
-        for (int i = 0; i < 10; ++i)
+        const float gap = ImGui::GetStyle().ItemSpacing.x;
+        float minimum = 1.f;
+        for (auto name : themeNames)
+            minimum = std::max(minimum, ImGui::CalcTextSize(name).x + 2 * ImGui::GetStyle().FramePadding.x);
+        const int columns = std::clamp(int((avail + gap) / (minimum + gap)), 1, 5);
+        float bw = (avail - gap * (columns - 1)) / columns;
+        for (int i = 0; i < IM_ARRAYSIZE(themeNames); ++i)
         {
             NyxPalette tp = GetPalette(i);
             ImGui::PushStyleColor(ImGuiCol_Button, tp.bg2);
@@ -5730,7 +5725,7 @@ static void DrawConfigTab(const NyxPalette& p)
             if (ImGui::Button(themeNames[i], { bw, 30.f }))
             {
                 g_cfg.uiTheme = i;
-                if (!g_cfg.accentOverride) config::Save();
+                config::Save();
             }
             ImGui::PopID();
             ImGui::PopStyleColor(4);
@@ -5740,10 +5735,10 @@ static void DrawConfigTab(const NyxPalette& p)
                 ImGui::GetWindowDrawList()->AddRect(mn, mx,
                     ImGui::ColorConvertFloat4ToU32(p.accent), 5.f, 0, 2.f);
             }
-            if ((i % 4) != 3) ImGui::SameLine();
+            if ((i + 1) % columns && i + 1 < IM_ARRAYSIZE(themeNames)) ImGui::SameLine();
         }
     }
-    NyxToggle("Animations", &g_cfg.uiAnimations, p);
+    if (NyxMatches("Interface colors")) nyx::ui::EditColors(p, g_cfg.uiColors);
     NyxSliderFloat("Opacity", &g_cfg.uiOpacity, 0.55f, 1.f, "%.2f");
     NyxSliderFloat("Scale##ui", &g_cfg.uiScale, 0.85f, 1.3f, "%.2f");
     NyxToggle("Custom accent", &g_cfg.accentOverride, p);
@@ -5943,15 +5938,14 @@ static void DrawConfigTab(const NyxPalette& p)
 
 static void DrawMenu(const NyxPalette& p)
 {
-    static float s_alpha = 0.f;
-    if (!g_cfg.menuVisible) { s_alpha = 0.f; return; }
-    if (g_cfg.uiAnimations)
-        s_alpha += (g_cfg.uiOpacity - s_alpha) * ImGui::GetIO().DeltaTime * 10.f;
-    else
-        s_alpha = g_cfg.uiOpacity;
-    if (s_alpha < 0.02f) s_alpha = 0.02f;
+    static nyx::ui::Fade fade;
+    const bool open = g_cfg.menuVisible;
+    const float alpha = fade.Step(open, g_cfg.uiAnimations && g_cfg.uiFade, ImGui::GetIO().DeltaTime);
+    if (alpha <= 0.f) return;
+    if (open) s_changes.OnOpen();
 
     ImGuiWindowFlags wf = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse;
+    if (!open) wf |= ImGuiWindowFlags_NoInputs;
     const float lh = ImGui::GetTextLineHeight();
     const float titleH = lh * 2.f + 26.f; // two text lines + padding, font-relative
 
@@ -5976,9 +5970,13 @@ static void DrawMenu(const NyxPalette& p)
     ImGui::SetNextWindowSizeConstraints(
         { std::min(720.f * g_cfg.uiScale, maxW), std::min(540.f * g_cfg.uiScale, maxH) },
         { maxW, maxH });
-    ImGui::SetNextWindowBgAlpha(s_alpha);
+    ImGui::SetNextWindowBgAlpha(g_cfg.uiOpacity);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { 0.f, 0.f });
     ImGui::Begin("##nyx_menu", nullptr, wf);
+    ImGui::PopStyleVar();
+    auto* menuWindow = ImGui::GetCurrentWindow();
+    ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, 1.f);
+    ImGui::BeginDisabled(!open);
     ImGui::PopStyleVar();
 
     ImVec2 wp = ImGui::GetWindowPos();
@@ -6010,6 +6008,9 @@ static void DrawMenu(const NyxPalette& p)
                           ImGui::ColorConvertFloat4ToU32(p.bg2), 0.f);
         dl->AddRectFilled({ wp.x, wp.y }, { wp.x + 4.f, wp.y + titleH }, acc, 0.f);
         dl->AddLine({ wp.x, wp.y + titleH }, { wp.x + ww, wp.y + titleH }, brd, 1.f);
+
+        if (g_cfg.uiAnimations && g_cfg.uiParticles)
+            nyx::ui::Particles(dl, wp, ww, titleH, p.accent);
 
         // matcha-style brand line: "NYX Interface [PRO]"
         float tx = wp.x + 16.f;
@@ -6061,7 +6062,11 @@ static void DrawMenu(const NyxPalette& p)
         ImGui::SetCursorScreenPos({ wp.x + ww - 34.f, wp.y + (titleH - 22.f) * 0.5f });
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.2f, 0.2f, 0.9f));
-        if (ImGui::SmallButton("X")) g_cfg.menuVisible = false;
+        if (ImGui::SmallButton("X"))
+        {
+            g_cfg.menuVisible = false;
+            g_overlay.SetClickThrough(true);
+        }
         ImGui::PopStyleColor(2);
     }
 
@@ -6099,7 +6104,7 @@ static void DrawMenu(const NyxPalette& p)
                 cx = wp.x + 14.f;
                 cy += pillH + 5.f;
             }
-            bool sel = (s_tab == i);
+            bool sel = (!s_changes.visible && s_tab == i);
             ImGui::SetCursorScreenPos({ cx, cy });
             ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, { 11.f, 5.f });
             if (sel)
@@ -6116,7 +6121,11 @@ static void DrawMenu(const NyxPalette& p)
                 ImGui::PushStyleColor(ImGuiCol_ButtonActive, p.header);
                 ImGui::PushStyleColor(ImGuiCol_Text, p.textDim);
             }
-            if (ImGui::Button(kTabs[i])) s_tab = i;
+            if (ImGui::Button(kTabs[i]))
+            {
+                s_changes.Dismiss();
+                s_tab = i;
+            }
             ImGui::PopStyleColor(4);
             ImGui::PopStyleVar();
             cx += pw + 6.f;
@@ -6124,7 +6133,8 @@ static void DrawMenu(const NyxPalette& p)
         ImGui::SetCursorScreenPos({ wp.x + ww - 14.f - searchW, wp.y + titleH + 6.f });
         ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, { 10.f, 5.f });
         ImGui::SetNextItemWidth(searchW);
-        ImGui::InputTextWithHint("##search", "Search features...", g_nyxSearch, sizeof(g_nyxSearch));
+        if (ImGui::InputTextWithHint("##search", "Search features...", g_nyxSearch, sizeof(g_nyxSearch)))
+            s_changes.Dismiss();
         ImGui::PopStyleVar();
         dl->AddLine({ wp.x, wp.y + contentTop }, { wp.x + ww, wp.y + contentTop }, brd, 1.f);
     }
@@ -6134,10 +6144,14 @@ static void DrawMenu(const NyxPalette& p)
     ImGui::SetCursorScreenPos({ wp.x + 12.f, wp.y + contentTop + 8.f });
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { 14.f, 12.f });
     ImGui::PushStyleColor(ImGuiCol_ChildBg, p.bg2);
-    ImGui::BeginChild("##content", { ww - 24.f, wh - contentTop - footH - 16.f }, false);
+    const bool showingChanges = s_changes.visible;
+    ImGui::BeginChild(showingChanges ? "##news" : "##content",
+        { ww - 24.f, wh - contentTop - footH - 16.f }, ImGuiChildFlags_AlwaysUseWindowPadding);
     ImGui::PopStyleColor();
+    if (showingChanges) s_changes.Draw(p, g_nyxFontBold);
     bool searching = NyxSearchActive();
     auto runTab = [&](int idx, const char* title, void (*fn)(const NyxPalette&)) {
+        if (showingChanges) return;
         if (searching)
         {
             NyxSection(title, &p);
@@ -6182,7 +6196,9 @@ static void DrawMenu(const NyxPalette& p)
         dl->AddText({ wp.x + ww - 16.f - stw, fy }, dim, st);
     }
 
+    ImGui::EndDisabled();
     ImGui::End();
+    nyx::ui::FadeWindow(menuWindow, alpha);
 }
 
 // ------------------------------------------------------------- dx11 host --
@@ -6551,10 +6567,12 @@ void Overlay::Run()
         // theme / scale hot-reload
         {
             static int s_lastTheme = -1;
+            static nyx::ui::Colors s_lastColors{};
             static float s_lastScale = -1.f;
             static bool s_lastOverride = false;
             static float s_lastAccent[3] = { -1.f, -1.f, -1.f };
             if (g_cfg.uiTheme != s_lastTheme || g_cfg.uiScale != s_lastScale ||
+                g_cfg.uiColors != s_lastColors ||
                 g_cfg.accentOverride != s_lastOverride ||
                 g_cfg.accent[0] != s_lastAccent[0] || g_cfg.accent[1] != s_lastAccent[1] ||
                 g_cfg.accent[2] != s_lastAccent[2])
@@ -6562,6 +6580,7 @@ void Overlay::Run()
                 ApplyNyxTheme(CurrentPalette());
                 ImGui::GetIO().FontGlobalScale = g_cfg.uiScale;
                 s_lastTheme = g_cfg.uiTheme;
+                s_lastColors = g_cfg.uiColors;
                 s_lastScale = g_cfg.uiScale;
                 s_lastOverride = g_cfg.accentOverride;
                 s_lastAccent[0] = g_cfg.accent[0];
@@ -6601,7 +6620,6 @@ void Overlay::Run()
             DrawNotifications(bg);
             DrawCvHealth(bg);
             DrawWatermark(pal);
-            DrawKeybindList(pal);
             if (g_cfg.aimbotEnabled && g_cfg.aimbotDrawFov && g_cfg.aimbotUseFov)
             {
                 ImU32 fc = g_cfg.aimbotFovColor == 1 ? IM_COL32(255, 255, 255, 220)
@@ -6618,7 +6636,9 @@ void Overlay::Run()
             }
         }
 
-        DrawMenu(CurrentPalette());
+        const auto menuPalette = CurrentPalette();
+        DrawMenu(menuPalette);
+        DrawKeybindList(menuPalette);
         DrawInfoBar(bg);
 
         ImGui::Render();

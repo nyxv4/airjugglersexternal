@@ -258,6 +258,8 @@ inline bool NyxKeyPicker(const char* id, int* vk, const char* (*vkNameFn)(int),
     if (!NyxMatches(id)) return false;
     static const char* s_capturing = nullptr;
     static bool s_armed = false;
+    if ((GImGui->CurrentItemFlags & ImGuiItemFlags_Disabled) && s_capturing == id)
+        s_capturing = nullptr;
     bool changed = false;
     bool capturing = (s_capturing == id);
 

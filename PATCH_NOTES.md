@@ -1,5 +1,15 @@
 # NYX External — Patch Notes
 
+## Unreleased interface changes
+
+- The menu shows a summary of recent interface changes on first open. Select **Got it** to dismiss it or **Config > View changelog** to reopen it.
+- Under **Config > Binds**, turn off **Lock position**, drag the Keybinds header, then click **Lock**. Use **Show active binds only** to hide idle rows. **Reset panel position** returns the panel to the upper left.
+- **Config > Menu** has independent fade and particle options. Turning off **Animations** disables both effects.
+- **Config > Appearance > Interface colors** changes seven colors independently. Reset one color or all seven to follow the selected theme. Matcha and Matcha V2 now survive a config reload.
+- Choose **Save config** to keep changes. Changelog dismissal is independent of profiles.
+
+Run `tools\test_ui.cmd` from an x64 Visual Studio developer command prompt to exercise the UI and profile logic in isolation.
+
 ## v58 — Fix: exe wouldn't open (update loop + menu gate)
 
 - **Updater loop:** `NYX_VERSION` in settings.h was never bumped past 56, so

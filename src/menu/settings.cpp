@@ -149,13 +149,19 @@ bool config::Load(const char* path)
     if (g_cfg.antiVoidDist > 200.f) g_cfg.antiVoidDist = 200.f;
     g_cfg.streamproof = get("streamproof", "1") == "1";
     g_cfg.menuKey = toInt(get("menu_key", "161"), 161);
-    g_cfg.uiTheme = clampi(toInt(get("ui_theme", "5"), 5), 0, 7);
+    g_cfg.uiTheme = clampi(toInt(get("ui_theme", "5"), 5), 0, 9);
     g_cfg.uiAnimations = get("ui_animations", "1") == "1";
+    g_cfg.uiFade = get("ui_fade", "1") == "1";
+    g_cfg.uiParticles = get("ui_particles", "0") == "1";
+    for (size_t i = 0; i < g_cfg.uiColors.size(); ++i)
+        g_cfg.uiColors[i] = nyx::ui::ParseTint(get(nyx::ui::roles[i].key, ""));
     g_cfg.uiOpacity = toFloat(get("ui_opacity", "0.97"), 0.97f);
+    if (!std::isfinite(g_cfg.uiOpacity)) g_cfg.uiOpacity = 0.97f;
     if (g_cfg.uiOpacity < 0.4f) g_cfg.uiOpacity = 0.4f;
     if (g_cfg.uiOpacity > 1.f) g_cfg.uiOpacity = 1.f;
     g_cfg.uiLayout = clampi(toInt(get("ui_layout", "1"), 1), 0, 1);
     g_cfg.uiScale = toFloat(get("ui_scale", "1"), 1.f);
+    if (!std::isfinite(g_cfg.uiScale)) g_cfg.uiScale = 1.f;
     if (g_cfg.uiScale < 0.85f) g_cfg.uiScale = 0.85f;
     if (g_cfg.uiScale > 1.3f) g_cfg.uiScale = 1.3f;
     g_cfg.moveSpeedOn = get("move_speed_on", "0") == "1";
@@ -184,6 +190,10 @@ bool config::Load(const char* path)
     g_cfg.hudEnabled = get("hud_enabled", "1") == "1";
     g_cfg.watermark = get("watermark", "1") == "1";
     g_cfg.keybindList = get("keybind_list", "1") == "1";
+    g_cfg.keybindLocked = get("keybind_locked", "1") == "1";
+    g_cfg.keybindActiveOnly = get("keybind_active_only", "0") == "1";
+    g_cfg.keybindX = nyx::ui::Position(get("keybind_x", "0"));
+    g_cfg.keybindY = nyx::ui::Position(get("keybind_y", "0"));
     g_cfg.accent[0] = toFloat(get("accent_r", "0.55"), 0.55f);
     g_cfg.accent[1] = toFloat(get("accent_g", "0.30"), 0.30f);
     g_cfg.accent[2] = toFloat(get("accent_b", "0.95"), 0.95f);
@@ -646,6 +656,14 @@ bool config::Save(const char* path)
     f << "menu_key=" << g_cfg.menuKey << "\n";
     f << "ui_theme=" << g_cfg.uiTheme << "\n";
     f << "ui_animations=" << g_cfg.uiAnimations << "\n";
+    f << "ui_fade=" << g_cfg.uiFade << "\n";
+    f << "ui_particles=" << g_cfg.uiParticles << "\n";
+    for (size_t i = 0; i < g_cfg.uiColors.size(); ++i)
+    {
+        const auto& t = g_cfg.uiColors[i];
+        if (t.enabled)
+            f << nyx::ui::roles[i].key << "=" << t.rgb[0] << ' ' << t.rgb[1] << ' ' << t.rgb[2] << '\n';
+    }
     f << "ui_opacity=" << g_cfg.uiOpacity << "\n";
     f << "ui_layout=" << g_cfg.uiLayout << "\n";
     f << "ui_scale=" << g_cfg.uiScale << "\n";
@@ -668,6 +686,10 @@ bool config::Save(const char* path)
     f << "hud_enabled=" << g_cfg.hudEnabled << "\n";
     f << "watermark=" << g_cfg.watermark << "\n";
     f << "keybind_list=" << g_cfg.keybindList << "\n";
+    f << "keybind_locked=" << g_cfg.keybindLocked << "\n";
+    f << "keybind_active_only=" << g_cfg.keybindActiveOnly << "\n";
+    f << "keybind_x=" << g_cfg.keybindX << "\n";
+    f << "keybind_y=" << g_cfg.keybindY << "\n";
     // ---- valex parity ----
     f << "spin_axis=" << g_cfg.spinAxis << "\n";
     f << "aimbot_sticky=" << g_cfg.aimbotSticky << "\n";

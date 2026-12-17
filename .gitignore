@@ -5,6 +5,7 @@ x64/
 *.suo
 .vs/
 config/nyx.cfg
+config/ui-changelog-seen.txt
 nyx_debug.log
 imgui.ini
 internal/build/

@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include <cstdint>
+#include "ui_preferences.h"
 
 struct Settings
 {
@@ -110,9 +111,12 @@ struct Settings
     int menuKey = 0xA1;         // VK_RSHIFT
 
     // ui
-    // 0=midnight 1=incognito 2=neon 3=light 4=vape 5=nyx 6=cherry 7=ocean
+    // 0=midnight 1=incognito 2=neon 3=light 4=vape 5=nyx 6=cherry 7=ocean 8=matcha 9=matcha v2
     int uiTheme = 5;
-    bool uiAnimations = true;   // fade-in on menu open, pulse on status indicators
+    bool uiAnimations = true;   // allow menu motion and status pulses
+    bool uiFade = true;
+    bool uiParticles = false;
+    nyx::ui::Colors uiColors{};
     float uiOpacity = 0.97f;    // overall window background alpha 0.5-1.0
     int uiLayout = 1;           // sidebar is the only layout now
     float accent[3] = { 0.55f, 0.30f, 0.95f }; // nyx purple
@@ -122,7 +126,10 @@ struct Settings
     // toggles below still gate each piece.
     bool hudEnabled = true;
     bool watermark = true;       // top-right HUD pill
-    bool keybindList = true;     // top-left active-binds HUD
+    bool keybindList = true;
+    bool keybindLocked = true;
+    bool keybindActiveOnly = false;
+    float keybindX = 0.f, keybindY = 0.f; // fraction of available travel
     float uiScale = 1.f;        // imgui font/global scale
     // movement suite (humanoid writes - originals restored on disable)
     bool moveSpeedOn = false; float moveSpeed = 24.f;  // walkspeed 16-100
