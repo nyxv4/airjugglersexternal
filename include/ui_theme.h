@@ -186,6 +186,26 @@ inline NyxPalette NyxPalette_Matcha() {
     };
 }
 
+// matcha v2 external - near-black glass, leaf green accent
+inline NyxPalette NyxPalette_MatchaUI() {
+    return {
+        /*bg*/       {0.045f,0.045f,0.055f,1.f},
+        /*bg2*/      {0.075f,0.075f,0.090f,1.f},
+        /*bg3*/      {0.105f,0.105f,0.125f,1.f},
+        /*accent*/   {0.34f,0.80f,0.42f,1.f},  // matcha leaf green
+        /*accentHov*/{0.42f,0.88f,0.50f,1.f},
+        /*accentAct*/{0.27f,0.68f,0.34f,1.f},
+        /*text*/     {0.93f,0.93f,0.95f,1.f},
+        /*textDim*/  {0.52f,0.52f,0.58f,1.f},
+        /*border*/   {0.15f,0.15f,0.19f,1.f},
+        /*green*/    {0.34f,0.95f,0.53f,1.f},
+        /*red*/      {0.93f,0.30f,0.32f,1.f},
+        /*yellow*/   {0.98f,0.78f,0.20f,1.f},
+        /*header*/   {0.09f,0.09f,0.12f,1.f},
+        /*headerHov*/{0.13f,0.13f,0.17f,1.f},
+    };
+}
+
 inline NyxPalette GetPalette(int theme) {
     switch (theme) {
         case 0: return NyxPalette_Midnight();
@@ -198,6 +218,7 @@ inline NyxPalette GetPalette(int theme) {
         case 6: return NyxPalette_Cherry();
         case 7: return NyxPalette_Ocean();
         case 8: return NyxPalette_Matcha();
+        case 9: return NyxPalette_MatchaUI();
     }
 }
 

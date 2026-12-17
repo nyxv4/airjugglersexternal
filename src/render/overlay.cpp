@@ -5714,12 +5714,12 @@ static void DrawConfigTab(const NyxPalette& p)
     NyxSection("APPEARANCE", &p);
     {
         static const char* themeNames[] = {
-            "Midnight", "Incognito", "Neon", "Light", "Vape", "Nyx", "Cherry", "Ocean", "Matcha"
+            "Midnight", "Incognito", "Neon", "Light", "Vape", "Nyx", "Cherry", "Ocean", "Matcha", "Matcha V2"
         };
         ImGui::TextUnformatted("Theme");
         float avail = ImGui::GetContentRegionAvail().x;
         float bw = (avail - ImGui::GetStyle().ItemSpacing.x * 3.f) / 4.f;
-        for (int i = 0; i < 9; ++i)
+        for (int i = 0; i < 10; ++i)
         {
             NyxPalette tp = GetPalette(i);
             ImGui::PushStyleColor(ImGuiCol_Button, tp.bg2);
@@ -5954,7 +5954,6 @@ static void DrawMenu(const NyxPalette& p)
     ImGuiWindowFlags wf = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse;
     const float lh = ImGui::GetTextLineHeight();
     const float titleH = lh * 2.f + 26.f; // two text lines + padding, font-relative
-    const float sideW = 184.f;
 
     // Size once per launch, clamped to the screen. v52's fixed 880x680 with
     // a 700x500 minimum could exceed small-scaled displays and slice the
@@ -6012,9 +6011,24 @@ static void DrawMenu(const NyxPalette& p)
         dl->AddRectFilled({ wp.x, wp.y }, { wp.x + 4.f, wp.y + titleH }, acc, 0.f);
         dl->AddLine({ wp.x, wp.y + titleH }, { wp.x + ww, wp.y + titleH }, brd, 1.f);
 
+        // matcha-style brand line: "NYX Interface [PRO]"
+        float tx = wp.x + 16.f;
         if (g_nyxFontBold) ImGui::PushFont(g_nyxFontBold);
-        dl->AddText({ wp.x + 16.f, wp.y + 9.f }, txt, "NYX");
+        dl->AddText({ tx, wp.y + 9.f }, txt, "NYX");
+        float brandW = ImGui::CalcTextSize("NYX").x;
         if (g_nyxFontBold) ImGui::PopFont();
+        float ix = tx + brandW + 7.f;
+        dl->AddText({ ix, wp.y + 9.f }, dim, "Interface");
+        ix += ImGui::CalcTextSize("Interface").x + 10.f;
+        {
+            const char* pro = "PRO";
+            ImVec2 psz = ImGui::CalcTextSize(pro);
+            float bw = psz.x + 12.f, bh = psz.y + 4.f;
+            float by = wp.y + 9.f + (lh - bh) * 0.5f;
+            dl->AddRectFilled({ ix, by }, { ix + bw, by + bh }, acc, 4.f);
+            dl->AddText({ ix + 6.f, by + 2.f },
+                        ImGui::ColorConvertFloat4ToU32({ p.bg.x, p.bg.y, p.bg.z, 1.f }), pro);
+        }
         char sub[64];
         std::snprintf(sub, sizeof(sub), "v%s  -  BEDWARS EXTERNAL", NYX_VERSION);
         // second line sits a full line-height below the first - v52 put it
@@ -6051,69 +6065,77 @@ static void DrawMenu(const NyxPalette& p)
         ImGui::PopStyleColor(2);
     }
 
-    // ── sidebar ──
+    // ── matcha top tab bar: pill buttons in a row, search pinned right ──
     static int s_tab = 0;
     static const char* kTabs[] = { "Aimbot", "Exploits", "Visuals", "Crosshair", "Hitbox",
                                    "Movement", "Players", "Game", "Keybinds", "Minexe", "Config" };
     constexpr int kNumTabs = 11;
-    ImGui::SetCursorScreenPos({ wp.x, wp.y + titleH });
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { 12.f, 12.f });
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, p.sidebar);
-    ImGui::BeginChild("##side", { sideW, wh - titleH }, false,
-                      ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
-    ImGui::PopStyleColor();
-    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, { 10.f, 6.f });
-    ImGui::InputTextWithHint("##search", "Search features...", g_nyxSearch, sizeof(g_nyxSearch));
-    ImGui::PopStyleVar();
-    ImGui::Dummy({ 0.f, 6.f });
+    const float searchW = 168.f;
+    const float pillH = lh + 10.f;
+    const float pillsMaxX = ww - 14.f - searchW - 10.f;
 
-    float tabW = std::max(80.f, ImGui::GetContentRegionAvail().x);
-    float tabH = std::max(30.f, lh + 14.f);
-    for (int i = 0; i < kNumTabs; ++i)
+    // count wrapped rows so the bar height covers every pill
+    int tabRows = 1;
     {
-        bool sel = (s_tab == i);
-        if (ImGui::Selectable(kTabs[i], sel, 0, { tabW, tabH }))
-            s_tab = i;
-        if (sel)
+        float cx = 14.f;
+        for (int i = 0; i < kNumTabs; ++i)
         {
-            ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
-            ImGui::GetWindowDrawList()->AddRectFilled(
-                { mn.x - 12.f, mn.y + 4.f }, { mn.x - 9.f, mx.y - 4.f }, acc, 1.5f);
+            float pw = ImGui::CalcTextSize(kTabs[i]).x + 22.f;
+            if (cx + pw > pillsMaxX && cx > 14.f) { ++tabRows; cx = 14.f; }
+            cx += pw + 6.f;
         }
-        ImGui::Dummy({ 0.f, 2.f });
     }
+    const float tabBarH = (float)tabRows * pillH + (float)(tabRows - 1) * 5.f + 12.f;
+    const float contentTop = titleH + tabBarH;
 
-    // sidebar footer status, anchored by line heights (not fixed pixels)
     {
-        float footerH = lh * 4.f + 22.f + ImGui::GetStyle().ItemSpacing.y * 4.f;
-        // anchor to the child's bottom edge (local coords) so the last
-        // line can never spill past the window border when tabs are tall
-        float targetY = ImGui::GetWindowHeight() - ImGui::GetStyle().WindowPadding.y - footerH;
-        if (ImGui::GetCursorPosY() < targetY) ImGui::SetCursorPosY(targetY);
-        bool att = g_mem.IsAttached();
-        ImDrawList* sdl = ImGui::GetWindowDrawList();
-        ImVec2 cur = ImGui::GetCursorScreenPos();
-        ImU32 dot = att ? ImGui::ColorConvertFloat4ToU32(p.green)
-                        : ImGui::ColorConvertFloat4ToU32(p.red);
-        sdl->AddCircleFilled({ cur.x + 5.f, cur.y + lh * 0.5f }, 4.f, dot);
-        ImGui::SetCursorScreenPos({ cur.x + 16.f, cur.y });
-        ImGui::TextUnformatted(att ? "Attached" : "Detached");
-        ImGui::SetCursorScreenPos(cur);
-        ImGui::Dummy({ 0.f, lh + 2.f });
-        char fpsBuf[32];
-        std::snprintf(fpsBuf, sizeof(fpsBuf), "%.0f FPS", ImGui::GetIO().Framerate);
-        ImGui::TextDisabled("%s", fpsBuf);
-        ImGui::TextDisabled("BedWars: %s",
-            g_isBedWars == 1 ? "yes" : (g_isBedWars == 0 ? "no" : "unknown"));
-        ImGui::TextDisabled("%s", offsets::Ready() ? offsets::ClientVersion().c_str() : "Offsets: fetching");
+        float cy = wp.y + titleH + 6.f;
+        float cx = wp.x + 14.f;
+        for (int i = 0; i < kNumTabs; ++i)
+        {
+            float pw = ImGui::CalcTextSize(kTabs[i]).x + 22.f;
+            if (cx + pw > wp.x + pillsMaxX && cx > wp.x + 14.f)
+            {
+                cx = wp.x + 14.f;
+                cy += pillH + 5.f;
+            }
+            bool sel = (s_tab == i);
+            ImGui::SetCursorScreenPos({ cx, cy });
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, { 11.f, 5.f });
+            if (sel)
+            {
+                ImGui::PushStyleColor(ImGuiCol_Button, p.bg3);
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, p.bg3);
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, p.bg3);
+                ImGui::PushStyleColor(ImGuiCol_Text, p.accent);
+            }
+            else
+            {
+                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.f, 0.f, 0.f, 0.f));
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, p.headerHov);
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, p.header);
+                ImGui::PushStyleColor(ImGuiCol_Text, p.textDim);
+            }
+            if (ImGui::Button(kTabs[i])) s_tab = i;
+            ImGui::PopStyleColor(4);
+            ImGui::PopStyleVar();
+            cx += pw + 6.f;
+        }
+        ImGui::SetCursorScreenPos({ wp.x + ww - 14.f - searchW, wp.y + titleH + 6.f });
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, { 10.f, 5.f });
+        ImGui::SetNextItemWidth(searchW);
+        ImGui::InputTextWithHint("##search", "Search features...", g_nyxSearch, sizeof(g_nyxSearch));
+        ImGui::PopStyleVar();
+        dl->AddLine({ wp.x, wp.y + contentTop }, { wp.x + ww, wp.y + contentTop }, brd, 1.f);
     }
-    ImGui::EndChild();
-    ImGui::PopStyleVar(); // sidebar WindowPadding
 
-    // ── content ──
-    ImGui::SetCursorScreenPos({ wp.x + sideW, wp.y + titleH });
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { 18.f, 16.f });
-    ImGui::BeginChild("##content", { ww - sideW, wh - titleH }, false);
+    // ── content card ──
+    const float footH = lh + 14.f;
+    ImGui::SetCursorScreenPos({ wp.x + 12.f, wp.y + contentTop + 8.f });
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { 14.f, 12.f });
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, p.bg2);
+    ImGui::BeginChild("##content", { ww - 24.f, wh - contentTop - footH - 16.f }, false);
+    ImGui::PopStyleColor();
     bool searching = NyxSearchActive();
     auto runTab = [&](int idx, const char* title, void (*fn)(const NyxPalette&)) {
         if (searching)
@@ -6140,6 +6162,25 @@ static void DrawMenu(const NyxPalette& p)
     runTab(10, "CONFIG", DrawConfigTab);
     ImGui::EndChild();
     ImGui::PopStyleVar(); // content WindowPadding
+
+    // card outline + status footer (matcha: dim one-liner at the bottom)
+    dl->AddRect({ wp.x + 12.f, wp.y + contentTop + 8.f },
+                { wp.x + ww - 12.f, wp.y + wh - footH - 8.f }, brd, 8.f, 0, 1.f);
+    {
+        float fy = wp.y + wh - footH + 5.f;
+        bool att = g_mem.IsAttached();
+        ImU32 dot = att ? ImGui::ColorConvertFloat4ToU32(p.green)
+                        : ImGui::ColorConvertFloat4ToU32(p.red);
+        dl->AddCircleFilled({ wp.x + 20.f, fy + lh * 0.5f }, 4.f, dot);
+        dl->AddText({ wp.x + 30.f, fy }, dim, att ? "Attached" : "Detached");
+        char st[160];
+        std::snprintf(st, sizeof(st), "%.0f FPS   |   BedWars: %s   |   %s",
+            ImGui::GetIO().Framerate,
+            g_isBedWars == 1 ? "yes" : (g_isBedWars == 0 ? "no" : "unknown"),
+            offsets::Ready() ? offsets::ClientVersion().c_str() : "offsets: fetching");
+        float stw = ImGui::CalcTextSize(st).x;
+        dl->AddText({ wp.x + ww - 16.f - stw, fy }, dim, st);
+    }
 
     ImGui::End();
 }
