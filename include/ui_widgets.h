@@ -135,19 +135,17 @@ inline bool NyxToggle(const char* label, bool* v, const NyxPalette& p)
                 ImGui::ColorConvertFloat4ToU32(*v ? p.text : p.textDim), edisp);
     dl->PopClipRect();
 
-    // switch (right-aligned)
+    // One hit target for both the label and the right-aligned switch.
     ImVec2 swPos = { pos.x + avail - sw, pos.y + (rowH - sh) * 0.5f };
-    ImGui::SetCursorScreenPos(swPos);
     char btnId[128];
     std::snprintf(btnId, sizeof(btnId), "##tog_%s", label);
-    ImGui::InvisibleButton(btnId, { sw, sh });
+    bool changed = ImGui::InvisibleButton(btnId, { avail, rowH });
     bool hov = ImGui::IsItemHovered();
-    bool changed = false;
-    if (ImGui::IsItemClicked()) { *v = !*v; changed = true; }
+    if (changed) *v = !*v;
 
     float* anim = ImGui::GetStateStorage()->GetFloatRef(id, *v ? 1.f : 0.f);
     float target = *v ? 1.f : 0.f;
-    *anim += (target - *anim) * ImGui::GetIO().DeltaTime * 14.f;
+    *anim += (target - *anim) * std::min(1.f, ImGui::GetIO().DeltaTime * 14.f);
     float t = *anim;
     if (t < 0.f) t = 0.f; else if (t > 1.f) t = 1.f;
 
@@ -163,8 +161,6 @@ inline bool NyxToggle(const char* label, bool* v, const NyxPalette& p)
     float ky = swPos.y + r;
     dl->AddCircleFilled({ kx, ky }, r - 3.f, IM_COL32(255, 255, 255, 248));
 
-    ImGui::SetCursorScreenPos({ pos.x, pos.y + rowH });
-    ImGui::Dummy({ avail, 0.f });
     return changed;
 }
 

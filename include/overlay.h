@@ -15,7 +15,7 @@ public:
     bool Create(HINSTANCE inst);
     void Run();
     void Shutdown();
-    void SetClickThrough(bool clickThrough);
+    void SetMenuVisible(bool visible);
     void ApplyStreamproof();
 };
 

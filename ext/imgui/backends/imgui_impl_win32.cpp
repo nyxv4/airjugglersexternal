@@ -709,6 +709,14 @@ IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandlerEx(HWND hwnd, UINT msg, WPA
         io.AddMouseButtonEvent(button, false);
         return 0;
     }
+    case WM_CAPTURECHANGED:
+        // A window can lose capture mid-drag without ever receiving button-up.
+        // Normal button-up clears its bit before calling ReleaseCapture().
+        for (int button = 0; button < 5; ++button)
+            if (bd->MouseButtonsDown & (1 << button))
+                io.AddMouseButtonEvent(button, false);
+        bd->MouseButtonsDown = 0;
+        return 0;
     case WM_MOUSEWHEEL:
         io.AddMouseWheelEvent(0.0f, (float)GET_WHEEL_DELTA_WPARAM(wParam) / (float)WHEEL_DELTA);
         return 0;

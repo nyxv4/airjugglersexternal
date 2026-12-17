@@ -2,14 +2,123 @@
 #include "settings.h"
 #include "ui_panels.h"
 #include "ui_bind_panel.h"
+#include "ui_input.h"
+#include "ui_widgets.h"
+#include "backends/imgui_impl_win32.h"
 #include <cassert>
 #include <cstdio>
 
 using namespace nyx::ui;
 namespace fs = std::filesystem;
+ImFont* g_nyxFontBold = nullptr;
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
+static LRESULT CALLBACK TestWndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
+{
+    if (ImGui_ImplWin32_WndProcHandler(h, msg, w, l)) return 1;
+    return DefWindowProcW(h, msg, w, l);
+}
+
+// Exercise the real backend on a hidden window. All messages stay inside
+// this test process. No display, desktop clicks or foreground changes.
+static void TestInput(const NyxPalette& p)
+{
+    WNDCLASSW wc{};
+    wc.lpfnWndProc = TestWndProc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.lpszClassName = L"NyxInputTest";
+    assert(RegisterClassW(&wc));
+    const DWORD keep = WS_EX_LAYERED | WS_EX_TOOLWINDOW;
+    HWND h = CreateWindowExW(keep | passiveStyles, wc.lpszClassName, L"", WS_POPUP,
+                             0, 0, 640, 360, nullptr, nullptr, wc.hInstance, nullptr);
+    assert(h && ImGui_ImplWin32_Init(h));
+    MenuInput input;
+    auto check = [&](bool open) {
+        assert(input.SetOpen(h, open));
+        const DWORD style = GetWindowLongW(h, GWL_EXSTYLE);
+        assert((style & (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)) ==
+               (open ? 0 : (WS_EX_TRANSPARENT | WS_EX_NOACTIVATE)));
+        assert((style & keep) == keep);
+    };
+    check(true);
+    bool value = false, disabled = false;
+    float amount = 0;
+    char query[32]{};
+    auto frame = [&] {
+        ImGui_ImplWin32_NewFrame();
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos({0, 0});
+        ImGui::SetNextWindowSize({500, 240});
+        ImGui::Begin("##input", nullptr, ImGuiWindowFlags_NoDecoration);
+        ImGui::SetCursorScreenPos({20, 20});
+        ImGui::BeginDisabled(disabled);
+        NyxToggle("Animations", &value, p);
+        ImGui::EndDisabled();
+        ImGui::SetCursorScreenPos({20, 85});
+        NyxSliderFloat("Opacity", &amount, 0.f, 1.f);
+        ImGui::SetCursorScreenPos({20, 150});
+        ImGui::InputText("##search", query, sizeof(query));
+        ImGui::End();
+        ImGui::Render();
+    };
+    auto mouse = [&](UINT msg, int x, int y) {
+        SendMessageW(h, msg, 0, MAKELPARAM(x, y));
+        frame();
+    };
+    auto click = [&](int x, int y) {
+        mouse(WM_MOUSEMOVE, x, y);
+        mouse(WM_LBUTTONDOWN, x, y);
+        mouse(WM_LBUTTONUP, x, y);
+    };
+    frame();
+    click(35, 32);
+    assert(value);
+    click(470, 32);
+    assert(!value);
+    disabled = true;
+    click(470, 32);
+    assert(!value);
+    disabled = false;
+    mouse(WM_MOUSEMOVE, 200, 95);
+    mouse(WM_LBUTTONDOWN, 200, 95);
+    assert(GetCapture() == h);
+    mouse(WM_MOUSEMOVE, 395, 95);
+    assert(amount > 0.65f);
+    check(false); // hotkey during a drag
+    assert(GetCapture() != h);
+    frame();
+    assert(!ImGui::IsMouseDown(ImGuiMouseButton_Left));
+    check(true);
+    click(40, 160);
+    SendMessageW(h, WM_CHAR, 'a', 0);
+    frame();
+    assert(std::string(query) == "a");
+    check(false);
+    ImGui_ImplWin32_Shutdown();
+    DestroyWindow(h);
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    std::puts("PASS  menu styles, toggle label and switch, disabled state, slider drag, capture release and search");
+}
 
 static void TestSettings()
 {
+    // The harness runs from a fresh temporary working directory.
+    std::wstring exe(32768, L'\0');
+    auto length = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+    assert(length && length < exe.size());
+    exe.resize(length);
+    const auto expected = fs::path(exe).parent_path() / L"config";
+    assert(config::ProfilePath("nyx") == expected / "nyx.cfg");
+    assert(config::ProfilePath("my-theme_2") == expected / "my-theme_2.cfg");
+    assert(config::ProfilePath("1234") == expected / "1234.cfg");
+    assert(config::ProfilePath("../other").empty());
+    assert(config::ProfilePath("C:\\other").empty());
+    g_cfg.uiTheme = 7;
+    assert(!config::Load("missing.cfg") && g_cfg.uiTheme == 7);
+    std::ofstream("profile.cfg") << "# incomplete profile\n";
+    assert(!config::Load("profile.cfg") && g_cfg.uiTheme == 7);
+    assert(!config::Save("profile.cfg/blocked.cfg"));
+    std::puts("PASS  installation-relative profiles and missing, empty and unwritable files");
     for (int theme = 0; theme < 10; ++theme)
     {
         g_cfg.uiTheme = theme;
@@ -151,6 +260,7 @@ int main()
     TestSettings();
     TestChanges(palette);
     TestPanel(palette);
+    TestInput(palette);
     ImGui::DestroyContext();
     fs::current_path(previous);
     fs::remove(dir / "config/ui-changelog-seen.txt");

@@ -30,6 +30,7 @@
 #include "settings.h"
 #include "ui_theme.h"
 #include "ui_widgets.h"
+#include "ui_input.h"
 #include "ui_panels.h"
 #include "ui_bind_panel.h"
 #include <dwmapi.h>
@@ -5426,9 +5427,8 @@ static void DrawGameTab(const NyxPalette& p)
         {
             if (g_lastPlaceId)
             {
-                char pth[MAX_PATH];
-                std::snprintf(pth, sizeof(pth), "config\\%llu.cfg", (unsigned long long)g_lastPlaceId);
-                if (config::Save(pth)) Notify("saved config for this place");
+                const auto path = config::ProfilePath(std::to_string(g_lastPlaceId));
+                Notify(config::Save(path) ? "saved config for this place" : "config save failed");
             }
         }
         if (!g_cfg.gameFavs.empty())
@@ -5656,7 +5656,7 @@ static void DrawKeybindsTab(const NyxPalette& p)
     }
 }
 
-static nyx::ui::Changelog s_changes;
+static nyx::ui::Changelog s_changes{ .marker = config::Directory() / L"ui-changelog-seen.txt" };
 
 static void DrawConfigTab(const NyxPalette& p)
 {
@@ -5769,6 +5769,7 @@ static void DrawConfigTab(const NyxPalette& p)
     ImGui::TextDisabled("INSERT still toggles this menu");
 
     NyxSection("SAVE / LOAD", &p);
+    ImGui::TextDisabled("Profiles are stored in the config folder beside the app.");
     {
         float avail = ImGui::GetContentRegionAvail().x;
         float half = (avail - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
@@ -5805,17 +5806,14 @@ static void DrawConfigTab(const NyxPalette& p)
         if (NyxButton("Save named", { half, 28.f }))
         {
             char clean[32]; sanitize(cfgName, clean, sizeof(clean));
-            char pth[MAX_PATH];
-            std::snprintf(pth, sizeof(pth), "config\\%s.cfg", clean);
-            setMsg(config::Save(pth) ? "Saved named config" : "Save failed", false);
+            bool ok = config::Save(config::ProfilePath(clean));
+            setMsg(ok ? "Saved named config" : "Save failed", !ok);
         }
         ImGui::SameLine();
         if (NyxButton("Load named", { half, 28.f }))
         {
             char clean[32]; sanitize(cfgName, clean, sizeof(clean));
-            char pth[MAX_PATH];
-            std::snprintf(pth, sizeof(pth), "config\\%s.cfg", clean);
-            bool ok = config::Load(pth);
+            bool ok = config::Load(config::ProfilePath(clean));
             setMsg(ok ? "Loaded named config" : "Named config not found - settings kept", !ok);
         }
     }
@@ -5845,7 +5843,7 @@ static void DrawConfigTab(const NyxPalette& p)
     {
         std::vector<std::string> files;
         std::error_code ec;
-        for (auto& e : std::filesystem::directory_iterator("config", ec))
+        for (auto& e : std::filesystem::directory_iterator(config::Directory(), ec))
         {
             if (e.is_regular_file() && e.path().extension() == ".cfg")
                 files.push_back(e.path().filename().string());
@@ -5863,8 +5861,7 @@ static void DrawConfigTab(const NyxPalette& p)
             float avail = ImGui::GetContentRegionAvail().x;
             float delW = 56.f, loadW = 64.f;
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - delW - ImGui::GetStyle().ItemSpacing.x - loadW - ImGui::GetStyle().ItemSpacing.x);
-            char pth[MAX_PATH];
-            std::snprintf(pth, sizeof(pth), "config\\%s", fn.c_str());
+            const auto pth = config::Directory() / fn;
             if (NyxButton("Load", { loadW, 22.f }))
             {
                 bool ok = config::Load(pth);
@@ -5878,9 +5875,9 @@ static void DrawConfigTab(const NyxPalette& p)
                 else
                 {
                     std::error_code rec;
-                    std::filesystem::remove(pth, rec);
+                    bool removed = std::filesystem::remove(pth, rec);
                     s_armedDelete.clear();
-                    setMsg("Config deleted", false);
+                    setMsg(removed ? "Config deleted" : "Delete failed", !removed);
                 }
             }
             ImGui::PopID();
@@ -6063,10 +6060,7 @@ static void DrawMenu(const NyxPalette& p)
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.2f, 0.2f, 0.9f));
         if (ImGui::SmallButton("X"))
-        {
-            g_cfg.menuVisible = false;
-            g_overlay.SetClickThrough(true);
-        }
+            g_overlay.SetMenuVisible(false);
         ImGui::PopStyleColor(2);
     }
 
@@ -6236,7 +6230,7 @@ bool Overlay::Create(HINSTANCE inst)
     RegisterClassExW(&wc);
 
     hwnd = CreateWindowExW(
-        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        WS_EX_LAYERED | nyx::ui::passiveStyles | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         wc.lpszClassName, L"NYX", WS_POPUP,
         0, 0, sw, sh, nullptr, nullptr, inst, nullptr);
     if (!hwnd) return false;
@@ -6244,7 +6238,7 @@ bool Overlay::Create(HINSTANCE inst)
     SetLayeredWindowAttributes(hwnd, RGB(0, 0, 0), 255, LWA_ALPHA);
     MARGINS m{ -1, -1, -1, -1 };
     DwmExtendFrameIntoClientArea(hwnd, &m);
-    ShowWindow(hwnd, SW_SHOW);
+    ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     ApplyStreamproof();
 
     DXGI_SWAP_CHAIN_DESC sd{};
@@ -6298,12 +6292,13 @@ void Overlay::ApplyStreamproof()
     }
 }
 
-void Overlay::SetClickThrough(bool clickThrough)
+void Overlay::SetMenuVisible(bool visible)
 {
-    LONG ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-    if (clickThrough) ex |= WS_EX_TRANSPARENT;
-    else ex &= ~WS_EX_TRANSPARENT;
-    SetWindowLongW(hwnd, GWL_EXSTYLE, ex);
+    static nyx::ui::MenuInput input;
+    if (input.SetOpen(hwnd, visible))
+        g_cfg.menuVisible = visible;
+    else
+        Log("[nyx] menu input change failed (error %lu)", GetLastError());
 }
 
 void Overlay::Run()
@@ -6312,9 +6307,12 @@ void Overlay::Run()
     // boot auto-load: the config named in the settings tab loads once
     if (!g_cfg.autoload.empty())
     {
-        char pth[MAX_PATH];
-        std::snprintf(pth, sizeof(pth), "config\\%s.cfg", g_cfg.autoload.c_str());
-        if (config::Load(pth)) Log("[nyx] auto-loaded config '%s'", g_cfg.autoload.c_str());
+        const auto name = g_cfg.autoload;
+        if (config::Load(config::ProfilePath(name)))
+        {
+            g_cfg.autoload = name;
+            Log("[nyx] auto-loaded config '%s'", name.c_str());
+        }
     }
     MSG msg;
     while (g_running)
@@ -6385,10 +6383,7 @@ void Overlay::Run()
         bool menuKey = menuFocus && key_down(g_cfg.menuKey);
         bool insKey = menuFocus && key_down(VK_INSERT);
         if (!justRebound && ((menuKey && !prevMenuKey) || (insKey && !prevIns)))
-        {
-            g_cfg.menuVisible = !g_cfg.menuVisible;
-            SetClickThrough(!g_cfg.menuVisible);
-        }
+            SetMenuVisible(!g_cfg.menuVisible);
         prevMenuKey = menuKey; prevIns = insKey;
 
         // offsets fetch on its own cadence (attach can invalidate via hint)
@@ -6446,10 +6441,8 @@ void Overlay::Run()
                     Notify(b);
                     if (g_cfg.gameAutoLoad)
                     {
-                        char pth[MAX_PATH];
-                        std::snprintf(pth, sizeof(pth), "config\\%llu.cfg",
-                                      (unsigned long long)pid);
-                        if (config::Load(pth)) Notify("auto-loaded place config");
+                        if (config::Load(config::ProfilePath(std::to_string(pid))))
+                            Notify("auto-loaded place config");
                     }
                 }
             }

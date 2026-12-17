@@ -1,5 +1,6 @@
 #pragma once
 #include <Windows.h>
+#include <filesystem>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -353,8 +354,13 @@ inline const char* NYX_VERSION = "58";
 
 namespace config
 {
+    // Keep profiles beside this installation even if a shortcut or launcher
+    // supplies a different working directory.
+    const std::filesystem::path& Directory();
+    std::filesystem::path ProfilePath(const std::string& name);
+
     // Load returns false (leaving g_cfg untouched) when the file can't be opened,
     // so loading a missing/typo'd config can never wipe current settings to defaults.
-    bool Load(const char* path = "config\\nyx.cfg");
-    bool Save(const char* path = "config\\nyx.cfg");
+    bool Load(const std::filesystem::path& path = ProfilePath("nyx"));
+    bool Save(const std::filesystem::path& path = ProfilePath("nyx"));
 }

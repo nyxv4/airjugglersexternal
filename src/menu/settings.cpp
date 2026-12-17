@@ -5,10 +5,29 @@
 
 Settings g_cfg;
 
-static std::unordered_map<std::string, std::string> read_kv(const char* path)
+const std::filesystem::path& config::Directory()
+{
+    static const auto dir = [] {
+        std::wstring exe(32768, L'\0');
+        const DWORD count = GetModuleFileNameW(nullptr, exe.data(), static_cast<DWORD>(exe.size()));
+        if (!count || count >= exe.size()) return std::filesystem::absolute(L"config");
+        exe.resize(count);
+        return std::filesystem::path(exe).parent_path() / L"config";
+    }();
+    return dir;
+}
+
+std::filesystem::path config::ProfilePath(const std::string& name)
+{
+    // The auto-load name can also come from a manually edited file.
+    constexpr auto allowed = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    if (name.empty() || name.find_first_not_of(allowed) != std::string::npos) return {};
+    return Directory() / (name + ".cfg");
+}
+
+static std::unordered_map<std::string, std::string> read_kv(std::istream& f)
 {
     std::unordered_map<std::string, std::string> kv;
-    std::ifstream f(path);
     std::string line;
     while (std::getline(f, line))
     {
@@ -24,13 +43,12 @@ static std::unordered_map<std::string, std::string> read_kv(const char* path)
 static int toInt(const std::string& s, int def) { try { return std::stoi(s); } catch (...) { return def; } }
 static float toFloat(const std::string& s, float def) { try { return std::stof(s); } catch (...) { return def; } }
 
-bool config::Load(const char* path)
+bool config::Load(const std::filesystem::path& path)
 {
-    {
-        std::ifstream probe(path);
-        if (!probe) return false; // missing file: keep current settings untouched
-    }
-    auto kv = read_kv(path);
+    std::ifstream f(path);
+    if (!f) return false;
+    auto kv = read_kv(f);
+    if (f.bad() || kv.empty()) return false;
     auto get = [&](const char* k, const char* def) {
         auto it = kv.find(k); return it == kv.end() ? std::string(def) : it->second;
     };
@@ -577,9 +595,11 @@ bool config::Load(const char* path)
     return true;
 }
 
-bool config::Save(const char* path)
+bool config::Save(const std::filesystem::path& path)
 {
-    CreateDirectoryA("config", nullptr);
+    std::error_code ec;
+    if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) return false;
     std::ofstream f(path, std::ios::trunc);
     if (!f) return false;
     f << "esp_box=" << g_cfg.espBox << "\n";
@@ -943,5 +963,6 @@ bool config::Save(const char* path)
     f << "mx_vm_right=" << g_cfg.mxVmRight << "\n";
     f << "mx_vm_up=" << g_cfg.mxVmUp << "\n";
     f << "mx_hybrid=" << g_cfg.mxHybrid << "\n";
+    f.close();
     return f.good();
 }
