@@ -25,6 +25,7 @@
 #include "backends/imgui_impl_dx11.h"
 #include "memory.h"
 #include "hybrid.h"
+#include "hybrid_proto.h"
 #include "offsets.h"
 #include "sdk.h"
 #include "settings.h"
@@ -61,6 +62,28 @@ ImFont* g_nyxFontBold = nullptr; // segoeuib, set in Create() (declared in ui_wi
 static std::atomic<bool> g_running{ true };
 static int g_width = 0, g_height = 0;
 static DWORD g_resolveFailSince = 0; // attach ok but Resolve keeps failing
+
+// ── centralized hybrid gate ────────────────────────────────────────────────
+// One place decides whether in-process functionality is available: the user
+// enabled it AND the payload is heartbeating. Dependent features call this;
+// when it flips off they are force-disabled and their resources cleaned up.
+static bool HybridReady() { return g_cfg.mxHybrid && hybrid::Active(); }
+
+// hybrid write path: mxHybridWrites routes Primitive.Size writes through the
+// injected payload (kOpWriteF32 x3) so they never touch WriteProcessMemory.
+// Falls back to WPM automatically while the payload is still coming up.
+static void WriteSize(uintptr_t primAddr, const Vec3& v)
+{
+    if (g_cfg.mxHybridWrites && HybridReady())
+    {
+        uintptr_t out;
+        hybrid::Call(kOpWriteF32, primAddr, 0, v.x, 0, 0, out) &&
+        hybrid::Call(kOpWriteF32, primAddr + 4, 0, v.y, 0, 0, out) &&
+        hybrid::Call(kOpWriteF32, primAddr + 8, 0, v.z, 0, 0, out);
+        return;
+    }
+    g_mem.Write<Vec3>(primAddr, v);
+}
 
 // ------------------------------------------------------------------ log ---
 static void Log(const char* fmt, ...)
@@ -1709,13 +1732,20 @@ static void DrawObjEsp(ImDrawList* dl)
 // valex parity: extra visuals + shared combat helpers
 // ==================================================================
 
-// notifications - small fading toasts top-center (game detection etc.)
-static std::vector<std::pair<std::string, double>> g_notifs;
+// notifications - vapev4 cards: right edge, bottom-up stack, slide-in,
+// title + text + colored 2px progress bar. type 0 info / 1 warning / 2 alert.
+struct NyxNotif { std::string title, text; int type = 0; double start = 0, end = 0; };
+static std::vector<NyxNotif> g_notifs;
+static void NotifyV(const std::string& title, const std::string& text, int type, double dur)
+{
+    double now = ImGui::GetTime();
+    g_notifs.push_back({ title, text, type, now, now + dur });
+    if (g_notifs.size() > 6) g_notifs.erase(g_notifs.begin());
+}
 static void Notify(const std::string& s)
 {
     if (!g_cfg.gameNotify) return;
-    g_notifs.push_back({ s, ImGui::GetTime() + 3.5 });
-    if (g_notifs.size() > 6) g_notifs.erase(g_notifs.begin());
+    NotifyV("nyx", s, 0, 3.5);
     Log("[nyx] notif: %s", s.c_str());
 }
 
@@ -2124,19 +2154,45 @@ static void DrawNotifications(ImDrawList* dl)
 {
     if (g_notifs.empty()) return;
     double now = ImGui::GetTime();
-    float y = 60.f;
-    for (auto it = g_notifs.begin(); it != g_notifs.end();)
+    const float cardH = 52.f, gap = 6.f;
+    float y = (float)g_height - 40.f; // bottom-up stack at the right edge (vape)
+    for (int i = (int)g_notifs.size() - 1; i >= 0; --i)
     {
-        if (now > it->second) { it = g_notifs.erase(it); continue; }
-        float alpha = (float)std::min(1.0, it->second - now);
-        ImVec2 ts = ImGui::CalcTextSize(it->first.c_str());
-        float w = ts.x + 28.f, x = ((float)g_width - w) * 0.5f;
+        NyxNotif& n = g_notifs[i];
+        if (now > n.end) { g_notifs.erase(g_notifs.begin() + i); continue; }
+        double age = now - n.start;
+        float in = (float)std::min(1.0, age / 0.4);     // slide-in over 0.4s
+        float outA = (float)std::min(1.0, n.end - now); // fade-out last 1s
+        float alpha = in * outA;
+        float ease = 1.f - (1.f - in) * (1.f - in) * (1.f - in); // ease-out cubic
+
+        ImVec2 ts = ImGui::CalcTextSize(n.text.c_str());
+        ImVec2 tt = ImGui::CalcTextSize(n.title.c_str());
+        float w = std::max(200.f, std::max(ts.x, tt.x) + 58.f);
+        float x = (float)g_width - w - 16.f + (1.f - ease) * (w + 20.f);
+        float cy = y - cardH;
         ImU32 a = (ImU32)(alpha * 255.f) << 24;
-        dl->AddRectFilled({ x, y }, { x + w, y + 26.f }, IM_COL32(15, 15, 20, 0) | (a * 0x8C / 255 << 24), 6.f);
-        dl->AddRect({ x, y }, { x + w, y + 26.f }, IM_COL32(140, 120, 255, 0) | a, 6.f, 0, 1.f);
-        dl->AddText({ x + 14.f, y + 6.f }, IM_COL32(235, 235, 245, 0) | a, it->first.c_str());
-        y += 32.f;
-        ++it;
+
+        // card body (vape: dark, 5px-ish corners)
+        dl->AddRectFilled({ x, cy }, { x + w, cy + cardH },
+            IM_COL32(21, 20, 21, 0) | ((a / 255 * 235) << 24), 6.f);
+        dl->AddRect({ x, cy }, { x + w, cy + cardH }, IM_COL32(255, 255, 255, 0) | (a / 255 * 30 << 24), 6.f, 0, 1.f);
+        // icon dot by type (vape: info=white, warning=orange, alert=red)
+        ImU32 icol = n.type == 2 ? IM_COL32(250, 50, 56, 0) | a
+                 : n.type == 1 ? IM_COL32(236, 129, 43, 0) | a
+                 : IM_COL32(220, 220, 220, 0) | a;
+        dl->AddCircleFilled({ x + 16.f, cy + cardH * 0.5f }, 5.f, icol);
+        // title (semibold-ish) + text
+        if (g_nyxFontBold) ImGui::PushFont(g_nyxFontBold);
+        dl->AddText({ x + 30.f, cy + 8.f }, IM_COL32(209, 209, 209, 0) | a, n.title.c_str());
+        if (g_nyxFontBold) ImGui::PopFont();
+        dl->AddText({ x + 30.f, cy + 8.f + ImGui::GetTextLineHeight() + 2.f },
+                    IM_COL32(170, 170, 170, 0) | a, n.text.c_str());
+        // 2px progress bar draining over the duration
+        float rem = (float)((n.end - now) / (n.end - n.start));
+        dl->AddRectFilled({ x + 3.f, cy + cardH - 4.f },
+                          { x + 3.f + (w - 6.f) * rem, cy + cardH - 2.f }, icol, 1.f);
+        y = cy - gap;
     }
 }
 
@@ -2772,7 +2828,7 @@ static void RestoreHitboxes()
         for (auto& [part, e] : g_hitboxMap)
             if (e.prim && PrimSane(e.prim) &&
                 g_mem.ReadPtr(part + OFF("BasePart", "Primitive")) == e.prim)
-                g_mem.Write<Vec3>(e.prim + OFF("Primitive", "Size"), e.orig);
+                WriteSize(e.prim + OFF("Primitive", "Size"), e.orig);
     g_hitboxMap.clear();
 }
 
@@ -2783,7 +2839,7 @@ static void RestoreHitboxBursts()
 {
     if (g_mem.IsAttached())
         for (auto& [prim, b] : g_hbBursts)
-            if (PrimSane(prim)) g_mem.Write<Vec3>(prim + OFF("Primitive", "Size"), b.restore);
+            if (PrimSane(prim)) WriteSize(prim + OFF("Primitive", "Size"), b.restore);
     g_hbBursts.clear();
 }
 
@@ -2802,7 +2858,7 @@ static void TickHitboxBursts(bool restoreAll)
                 Vec3 cur = g_mem.Read<Vec3>(prim + OFF("Primitive", "Size"));
                 if (cur.x != b.expected.x || cur.y != b.expected.y || cur.z != b.expected.z)
                 {
-                    g_mem.Write<Vec3>(prim + OFF("Primitive", "Size"), b.expected);
+                    WriteSize(prim + OFF("Primitive", "Size"), b.expected);
                     b.lastWrite = now;
                 }
             }
@@ -2810,7 +2866,7 @@ static void TickHitboxBursts(bool restoreAll)
             continue;
         }
         if (g_mem.IsAttached() && PrimSane(prim))
-            g_mem.Write<Vec3>(prim + OFF("Primitive", "Size"), b.restore);
+            WriteSize(prim + OFF("Primitive", "Size"), b.restore);
         it = g_hbBursts.erase(it);
     }
 }
@@ -2922,7 +2978,7 @@ static void RunHitbox()
             // prim address would corrupt whatever reused it
             if (g_mem.ReadPtr(part + OFF("BasePart", "Primitive")) != e.prim)
             { it = g_hitboxMap.erase(it); continue; }
-            g_mem.Write<Vec3>(e.prim + OFF("Primitive", "Size"), e.expected);
+            WriteSize(e.prim + OFF("Primitive", "Size"), e.expected);
             e.lastWrite = now;
         }
         ++it;
@@ -2976,7 +3032,7 @@ static void BurstTargetHitboxes()
             std::min(base.z * g_cfg.hitfixMult, std::max(12.f, base.z)) };
         if (exp.x <= base.x && exp.y <= base.y && exp.z <= base.z) continue; // nothing to gain
         g_hbBursts[prim] = HitboxBurst{ cur, exp, base, until, now };
-        g_mem.Write<Vec3>(prim + OFF("Primitive", "Size"), exp);
+        WriteSize(prim + OFF("Primitive", "Size"), exp);
         if (++n >= 8) break;
     }
     if (n)
@@ -4321,8 +4377,7 @@ static void RunAutoCollect()
 // g_objEsp above; your bed is whichever bed you respawn closest to.
 static void Alert(const std::string& s)
 {
-    g_notifs.push_back({ s, ImGui::GetTime() + 4.5 });
-    if (g_notifs.size() > 6) g_notifs.erase(g_notifs.begin());
+    NotifyV("alert", s, 2, 4.5);
     Log("[nyx] alert: %s", s.c_str());
 }
 
@@ -5637,7 +5692,21 @@ static void DrawMinexeTab(const NyxPalette& p)
     NyxSection("OVERLAY", &p);
     NyxToggle("Hybrid mode", &g_cfg.mxHybrid, p);
     ImGui::TextDisabled("Maps NyxInternal.dll into Roblox (manual map).");
-    ImGui::TextDisabled("%s", hybrid::Active() ? "payload: ACTIVE" : "payload: not running");
+    ImGui::TextDisabled("%s", hybrid::Active() ? "payload: ACTIVE" :
+        (g_cfg.mxHybrid ? "payload: waiting for attach..." : "payload: not running"));
+    {
+        // hybrid-dependent: disabled + auto-forced-off unless the payload is
+        // live (min.exe gates its hybrid features the same way)
+        bool hyb = HybridReady();
+        ImGui::Indent(12.f);
+        ImGui::BeginDisabled(!hyb);
+        bool hw = g_cfg.mxHybridWrites;
+        if (NyxToggle("In-process writes##hyb", &hw, p)) { g_cfg.mxHybridWrites = hw; config::Save(); }
+        ImGui::EndDisabled();
+        ImGui::Unindent(12.f);
+        ImGui::TextDisabled(hyb ? "(Hybrid) hitbox writes run inside the game process."
+                                : "(Hybrid) requires Hybrid mode + live payload.");
+    }
     NyxToggle("Info bar", &g_cfg.mxInfoBar, p);
     ImGui::TextDisabled("FPS + session time + name while menu is open.");
     NyxToggle("Hide console", &g_cfg.mxHideConsole, p);
@@ -5748,7 +5817,7 @@ static void DrawConfigTab(const NyxPalette& p)
     NyxSection("APPEARANCE", &p);
     {
         static const char* themeNames[] = {
-            "Midnight", "Incognito", "Neon", "Light", "Vape", "Nyx", "Cherry", "Ocean", "Matcha", "Matcha V2"
+            "Midnight", "Incognito", "Neon", "Light", "Vape", "Nyx", "Cherry", "Ocean", "Matcha", "Matcha V2", "VapeV4"
         };
         ImGui::TextUnformatted("Theme");
         float avail = ImGui::GetContentRegionAvail().x;
@@ -5988,7 +6057,7 @@ static void DrawMenu(const NyxPalette& p)
     ImGuiWindowFlags wf = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse;
     if (!open) wf |= ImGuiWindowFlags_NoInputs;
     const float lh = ImGui::GetTextLineHeight();
-    const float titleH = lh * 2.f + 26.f; // two text lines + padding, font-relative
+    const float titleH = lh + 22.f; // single-line vape header strip
 
     // Size once per launch, clamped to the screen. v52's fixed 880x680 with
     // a 700x500 minimum could exceed small-scaled displays and slice the
@@ -6028,14 +6097,17 @@ static void DrawMenu(const NyxPalette& p)
     ImU32 brd = ImGui::ColorConvertFloat4ToU32(p.border);
     ImU32 txt = ImGui::ColorConvertFloat4ToU32(p.text);
     ImU32 dim = ImGui::ColorConvertFloat4ToU32(p.textDim);
+    const float footH = lh + 14.f;
 
     dl->AddRectFilled({ wp.x + 5.f, wp.y + 7.f }, { wp.x + ww + 5.f, wp.y + wh + 7.f },
                       IM_COL32(0, 0, 0, 70), 12.f);
 
-    // drag handle across the title bar
+    // ── vapev4 chrome: no title bar - the whole frame drags by its header
+    // strip; left rail holds categories (vape's main window), right pane is
+    // the open category window (module card list).
     {
         ImGui::SetCursorScreenPos(wp);
-        ImGui::InvisibleButton("##hdrdrag", { ww - 160.f, titleH });
+        ImGui::InvisibleButton("##hdrdrag", { ww, titleH });
         if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left))
         {
             ImVec2 d = ImGui::GetIO().MouseDelta;
@@ -6043,51 +6115,32 @@ static void DrawMenu(const NyxPalette& p)
         }
     }
 
-    // ── title bar ──
+    // header strip: vape logo wordmark + v4 tag, streamproof pill + close
     {
-        dl->AddRectFilled(wp, { wp.x + ww, wp.y + titleH },
-                          ImGui::ColorConvertFloat4ToU32(p.bg2), 0.f);
-        dl->AddRectFilled({ wp.x, wp.y }, { wp.x + 4.f, wp.y + titleH }, acc, 0.f);
-        dl->AddLine({ wp.x, wp.y + titleH }, { wp.x + ww, wp.y + titleH }, brd, 1.f);
-
-        if (g_cfg.uiAnimations && g_cfg.uiParticles)
-            nyx::ui::Particles(dl, wp, ww, titleH, p.accent);
-
-        // matcha-style brand line: "NYX Interface [PRO]"
-        float tx = wp.x + 16.f;
+        float tx = wp.x + 14.f;
         if (g_nyxFontBold) ImGui::PushFont(g_nyxFontBold);
-        dl->AddText({ tx, wp.y + 9.f }, txt, "NYX");
-        float brandW = ImGui::CalcTextSize("NYX").x;
+        dl->AddText({ tx, wp.y + 11.f }, txt, "nyx");
+        float brandW = ImGui::CalcTextSize("nyx").x;
         if (g_nyxFontBold) ImGui::PopFont();
-        float ix = tx + brandW + 7.f;
-        dl->AddText({ ix, wp.y + 9.f }, dim, "Interface");
-        ix += ImGui::CalcTextSize("Interface").x + 10.f;
         {
-            const char* pro = "PRO";
-            ImVec2 psz = ImGui::CalcTextSize(pro);
-            float bw = psz.x + 12.f, bh = psz.y + 4.f;
-            float by = wp.y + 9.f + (lh - bh) * 0.5f;
-            dl->AddRectFilled({ ix, by }, { ix + bw, by + bh }, acc, 4.f);
-            dl->AddText({ ix + 6.f, by + 2.f },
-                        ImGui::ColorConvertFloat4ToU32({ p.bg.x, p.bg.y, p.bg.z, 1.f }), pro);
+            const char* v4 = "v4";
+            ImVec2 psz = ImGui::CalcTextSize(v4);
+            float bw = psz.x + 10.f, bh = psz.y + 3.f;
+            float bx = tx + brandW + 6.f, by = wp.y + 11.f + (lh - bh) * 0.5f;
+            dl->AddRectFilled({ bx, by }, { bx + bw, by + bh }, acc, 4.f);
+            dl->AddText({ bx + 5.f, by + 1.5f },
+                        ImGui::ColorConvertFloat4ToU32({ p.bg.x, p.bg.y, p.bg.z, 1.f }), v4);
         }
-        char sub[64];
-        std::snprintf(sub, sizeof(sub), "v%s  -  BEDWARS EXTERNAL", NYX_VERSION);
-        // second line sits a full line-height below the first - v52 put it
-        // at a fixed +26px, slicing its descenders at font scale > 1
-        dl->AddText({ wp.x + 16.f, wp.y + 9.f + lh + 2.f }, dim, sub);
 
         const char* spTxt = g_cfg.streamproof ? "STREAMPROOF" : "LIVE";
         ImU32 spCol = g_cfg.streamproof
             ? ImGui::ColorConvertFloat4ToU32(p.yellow)
             : ImGui::ColorConvertFloat4ToU32(p.green);
         ImVec2 spSz = ImGui::CalcTextSize(spTxt);
-        float pillW = spSz.x + 20.f, pillH = lh + 8.f;
-        float pillX = wp.x + ww - 42.f - pillW, pillY = wp.y + (titleH - pillH) * 0.5f;
-        dl->AddRectFilled({ pillX, pillY }, { pillX + pillW, pillY + pillH },
-                          IM_COL32(0, 0, 0, 90), 11.f);
-        dl->AddRect({ pillX, pillY }, { pillX + pillW, pillY + pillH }, spCol, 11.f, 0, 1.f);
-        dl->AddText({ pillX + 10.f, pillY + (pillH - lh) * 0.5f }, spCol, spTxt);
+        float pillW = spSz.x + 18.f, pillH = lh + 6.f;
+        float pillX = wp.x + ww - 34.f - pillW, pillY = wp.y + (titleH - pillH) * 0.5f;
+        dl->AddRect({ pillX, pillY }, { pillX + pillW, pillY + pillH }, spCol, 9.f, 0, 1.f);
+        dl->AddText({ pillX + 9.f, pillY + (pillH - lh) * 0.5f }, spCol, spTxt);
         ImGui::SetCursorScreenPos({ pillX, pillY });
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0, 0, 0, 0));
@@ -6100,7 +6153,7 @@ static void DrawMenu(const NyxPalette& p)
         }
         ImGui::PopStyleColor(3);
 
-        ImGui::SetCursorScreenPos({ wp.x + ww - 34.f, wp.y + (titleH - 22.f) * 0.5f });
+        ImGui::SetCursorScreenPos({ wp.x + ww - 28.f, wp.y + (titleH - 18.f) * 0.5f });
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
         ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.2f, 0.2f, 0.9f));
         if (ImGui::SmallButton("X"))
@@ -6108,119 +6161,141 @@ static void DrawMenu(const NyxPalette& p)
         ImGui::PopStyleColor(2);
     }
 
-    // ── matcha top tab bar: pill buttons in a row, search pinned right ──
+    // ── left rail: vapev4 'main window' - category buttons + search ──
+    // Every tab function is preserved - several categories host two sections
+    // (vape does the same: category windows hold many modules).
     static int s_tab = 0;
-    static const char* kTabs[] = { "Aimbot", "Exploits", "Visuals", "Crosshair", "Hitbox",
-                                   "Movement", "Players", "Game", "Keybinds", "Minexe", "Config" };
-    constexpr int kNumTabs = 11;
-    const float searchW = 168.f;
-    const float pillH = lh + 10.f;
-    const float pillsMaxX = ww - 14.f - searchW - 10.f;
+    static const char* kTabs[] = { "Combat", "Blatant", "Render", "Utility", "World",
+                                   "Friends", "Minigames", "Settings" };
+    constexpr int kNumTabs = 8;
+    const float railW = std::min(210.f, std::max(170.f, ww * 0.24f));
+    const float contentX = railW;
+    const float contentTop = titleH;
 
-    // count wrapped rows so the bar height covers every pill
-    int tabRows = 1;
+    // rail background = vape 'main window' Dark(Main,0.02)
+    dl->AddRectFilled({ wp.x, wp.y + titleH }, { wp.x + railW, wp.y + wh - footH },
+                      ImGui::ColorConvertFloat4ToU32(p.bg2), 0.f);
+    dl->AddLine({ wp.x + railW, wp.y + titleH }, { wp.x + railW, wp.y + wh - footH },
+                IM_COL32(255, 255, 255, 18), 1.f);
+    dl->AddLine({ wp.x, wp.y + titleH }, { wp.x + ww, wp.y + titleH },
+                IM_COL32(255, 255, 255, 18), 1.f);
+
+    // search box at the top of the rail (vape main window search)
     {
-        float cx = 14.f;
-        for (int i = 0; i < kNumTabs; ++i)
-        {
-            float pw = ImGui::CalcTextSize(kTabs[i]).x + 22.f;
-            if (cx + pw > pillsMaxX && cx > 14.f) { ++tabRows; cx = 14.f; }
-            cx += pw + 6.f;
-        }
+        ImGui::SetCursorScreenPos({ wp.x + 10.f, wp.y + titleH + 8.f });
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, { 8.f, 5.f });
+        ImGui::PushStyleColor(ImGuiCol_FrameBg, { 0.f, 0.f, 0.f, 0.35f });
+        ImGui::SetNextItemWidth(railW - 20.f);
+        if (ImGui::InputTextWithHint("##search", "Search...", g_nyxSearch, sizeof(g_nyxSearch)))
+            s_changes.Dismiss();
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar();
     }
-    const float tabBarH = (float)tabRows * pillH + (float)(tabRows - 1) * 5.f + 12.f;
-    const float contentTop = titleH + tabBarH;
 
+    // category buttons: vape rows - icon square + name; open = Light bg + green edge
     {
-        float cy = wp.y + titleH + 6.f;
-        float cx = wp.x + 14.f;
+        float cy = wp.y + titleH + 38.f;
+        const ImU32 catCols[] = {
+            IM_COL32(0xE8, 0x5D, 0x75, 255),   // Combat   (red)
+            IM_COL32(0xE8, 0x8A, 0x3A, 255),   // Blatant  (orange)
+            IM_COL32(0x4F, 0xA8, 0xE8, 255),   // Render   (blue)
+            IM_COL32(0x8A, 0xC3, 0x5A, 255),   // Utility  (lime)
+            IM_COL32(0x9A, 0x6D, 0xE8, 255),   // World    (purple)
+            IM_COL32(0xE8, 0xC4, 0x4F, 255),   // Friends  (gold)
+            IM_COL32(0x5A, 0xC8, 0xC0, 255),   // Profiles (teal)
+            IM_COL32(0xB8, 0xB8, 0xB8, 255),   // Settings (grey)
+        };
+        const float catH = lh + 14.f;
         for (int i = 0; i < kNumTabs; ++i)
         {
-            float pw = ImGui::CalcTextSize(kTabs[i]).x + 22.f;
-            if (cx + pw > wp.x + pillsMaxX && cx > wp.x + 14.f)
-            {
-                cx = wp.x + 14.f;
-                cy += pillH + 5.f;
-            }
             bool sel = (!s_changes.visible && s_tab == i);
-            ImGui::SetCursorScreenPos({ cx, cy });
-            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, { 11.f, 5.f });
+            ImVec2 bp{ wp.x + 8.f, cy };
+            ImVec2 bsz{ railW - 16.f, catH };
+            ImGui::SetCursorScreenPos(bp);
+            char id[32]; std::snprintf(id, sizeof(id), "##cat%d", i);
+            bool clicked = ImGui::InvisibleButton(id, bsz);
+            bool hov = ImGui::IsItemHovered();
+            if (clicked) { s_changes.Dismiss(); s_tab = i; }
+
             if (sel)
             {
-                ImGui::PushStyleColor(ImGuiCol_Button, p.bg3);
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, p.bg3);
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive, p.bg3);
-                ImGui::PushStyleColor(ImGuiCol_Text, p.accent);
+                dl->AddRectFilled(bp, { bp.x + bsz.x, bp.y + bsz.y },
+                    ImGui::ColorConvertFloat4ToU32(p.bg3), 4.f);
+                dl->AddRectFilled(bp, { bp.x + 3.f, bp.y + bsz.y },
+                    acc, 0.f);
             }
-            else
+            else if (hov)
             {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.f, 0.f, 0.f, 0.f));
-                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, p.headerHov);
-                ImGui::PushStyleColor(ImGuiCol_ButtonActive, p.header);
-                ImGui::PushStyleColor(ImGuiCol_Text, p.textDim);
+                dl->AddRectFilled(bp, { bp.x + bsz.x, bp.y + bsz.y },
+                    ImGui::ColorConvertFloat4ToU32(p.headerHov), 4.f);
             }
-            if (ImGui::Button(kTabs[i]))
-            {
-                s_changes.Dismiss();
-                s_tab = i;
-            }
-            ImGui::PopStyleColor(4);
-            ImGui::PopStyleVar();
-            cx += pw + 6.f;
+            // icon square (vape category icon), rounded
+            float isz = lh - 2.f;
+            float iy = bp.y + (bsz.y - isz) * 0.5f;
+            dl->AddRectFilled({ bp.x + 10.f, iy }, { bp.x + 10.f + isz, iy + isz },
+                catCols[i], 3.f);
+            ImU32 nameC = sel ? ImGui::ColorConvertFloat4ToU32(p.text)
+                              : ImGui::ColorConvertFloat4ToU32(p.textDim);
+            if (hov && !sel) nameC = ImGui::ColorConvertFloat4ToU32(p.text);
+            dl->AddText({ bp.x + 10.f + isz + 9.f, bp.y + (bsz.y - lh) * 0.5f }, nameC, kTabs[i]);
+            cy += catH + 2.f;
         }
-        ImGui::SetCursorScreenPos({ wp.x + ww - 14.f - searchW, wp.y + titleH + 6.f });
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, { 10.f, 5.f });
-        ImGui::SetNextItemWidth(searchW);
-        if (ImGui::InputTextWithHint("##search", "Search features...", g_nyxSearch, sizeof(g_nyxSearch)))
-            s_changes.Dismiss();
-        ImGui::PopStyleVar();
-        dl->AddLine({ wp.x, wp.y + contentTop }, { wp.x + ww, wp.y + contentTop }, brd, 1.f);
     }
 
-    // ── content card ──
-    const float footH = lh + 14.f;
-    ImGui::SetCursorScreenPos({ wp.x + 12.f, wp.y + contentTop + 8.f });
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { 14.f, 12.f });
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, p.bg2);
+    // ── content pane: the open category window's module list ──
+    ImGui::SetCursorScreenPos({ wp.x + contentX + 10.f, wp.y + contentTop + 8.f });
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { 12.f, 10.f });
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
     const bool showingChanges = s_changes.visible;
     ImGui::BeginChild(showingChanges ? "##news" : "##content",
-        { ww - 24.f, wh - contentTop - footH - 16.f }, ImGuiChildFlags_AlwaysUseWindowPadding);
+        { ww - contentX - 20.f, wh - contentTop - footH - 16.f }, ImGuiChildFlags_AlwaysUseWindowPadding);
     ImGui::PopStyleColor();
     if (showingChanges) s_changes.Draw(p, g_nyxFontBold);
     bool searching = NyxSearchActive();
-    auto runTab = [&](int idx, const char* title, void (*fn)(const NyxPalette&)) {
+    auto runTab2 = [&](void (*a)(const NyxPalette&), void (*b)(const NyxPalette&)) {
         if (showingChanges) return;
-        if (searching)
-        {
-            NyxSection(title, &p);
-            fn(p);
-            ImGui::Dummy({ 0.f, 10.f });
-        }
-        else if (s_tab == idx)
-        {
-            fn(p);
-        }
+        a(p); if (b) { ImGui::Dummy({ 0.f, 6.f }); b(p); }
     };
-    runTab(0, "AIMBOT", DrawAimbotTab);
-    runTab(1, "EXPLOITS", DrawExploitsTab);
-    runTab(2, "VISUALS", DrawVisualsTab);
-    runTab(3, "CROSSHAIR", DrawCrosshairTab);
-    runTab(4, "HITBOX", DrawHitboxTab);
-    runTab(5, "MOVEMENT", DrawMovementTab);
-    runTab(6, "PLAYERS", DrawPlayersTab);
-    runTab(7, "GAME", DrawGameTab);
-    runTab(8, "KEYBINDS", DrawKeybindsTab);
-    runTab(9, "MINEXE", DrawMinexeTab);
-    runTab(10, "CONFIG", DrawConfigTab);
+    auto runCat = [&](int idx, void (*a)(const NyxPalette&), void (*b)(const NyxPalette&) = nullptr) {
+        if (s_tab == idx) runTab2(a, b);
+    };
+    auto runSearch = [&](const char* title, void (*fn)(const NyxPalette&)) {
+        if (showingChanges) return;
+        NyxSection(title, &p);
+        fn(p);
+        ImGui::Dummy({ 0.f, 10.f });
+    };
+    if (searching)
+    {
+        runSearch("AIMBOT", DrawAimbotTab);
+        runSearch("KILLAURA", DrawHitboxTab);
+        runSearch("VISUALS", DrawVisualsTab);
+        runSearch("CROSSHAIR", DrawCrosshairTab);
+        runSearch("MOVEMENT", DrawMovementTab);
+        runSearch("EXPLOITS", DrawExploitsTab);
+        runSearch("PLAYERS", DrawPlayersTab);
+        runSearch("GAME", DrawGameTab);
+        runSearch("MINEXE", DrawMinexeTab);
+        runSearch("KEYBINDS", DrawKeybindsTab);
+        runSearch("CONFIG", DrawConfigTab);
+    }
+    else
+    {
+        runCat(0, DrawAimbotTab);                        // Combat: aimbot + killaura
+        runCat(1, DrawHitboxTab);                        // Blatant: hitbox + hitfix
+        runCat(2, DrawVisualsTab, DrawCrosshairTab);     // Render: esp + crosshair
+        runCat(3, DrawMovementTab);                      // Utility: movement
+        runCat(4, DrawExploitsTab, DrawGameTab);         // World: exploits + game
+        runCat(5, DrawPlayersTab);                       // Friends: players/whitelist
+        runCat(6, DrawMinexeTab);                        // Minigames: minexe/meta
+        runCat(7, DrawConfigTab, DrawKeybindsTab);       // Settings: config + binds
+    }
     ImGui::EndChild();
     ImGui::PopStyleVar(); // content WindowPadding
 
-    // card outline + status footer (matcha: dim one-liner at the bottom)
-    dl->AddRect({ wp.x + 12.f, wp.y + contentTop + 8.f },
-                { wp.x + ww - 12.f, wp.y + wh - footH - 8.f }, brd, 8.f, 0, 1.f);
+    // status footer (min.exe status language)
     {
         float fy = wp.y + wh - footH + 5.f;
-        // minexe status language: attached-but-unresolved is not "Attached."
         const char* state;
         bool ok;
         if (!g_mem.IsAttached())          { state = "Waiting for Roblox...";      ok = false; }
@@ -6412,7 +6487,7 @@ void Overlay::Run()
         // enabled; Active() watches its heartbeat on the shared channel
         {
             static DWORD hybridAt = 0;
-            static bool hybridSeen = false;
+            static bool hybridSeen = false, hybridLost = false;
             if (g_cfg.mxHybrid && g_mem.IsAttached() && !hybrid::Active() &&
                 GetTickCount() - hybridAt > 8000)
             {
@@ -6421,8 +6496,27 @@ void Overlay::Run()
                     Log("[nyx] hybrid payload mapped");
             }
             bool hyb = hybrid::Active();
-            if (hyb && !hybridSeen) { hybridSeen = true; Notify("hybrid mode active"); }
-            if (!hyb) hybridSeen = false;
+            if (hyb && !hybridSeen)
+            {
+                hybridSeen = true; hybridLost = false;
+                Notify("hybrid mode active");
+            }
+            if (!hyb && hybridSeen) { hybridSeen = false; hybridLost = true; }
+            // mode toggled off: close our end of the channel (the payload
+            // stays resident - a manual map can't be unmapped from outside)
+            if (!g_cfg.mxHybrid && g_mem.IsAttached()) hybrid::Detach();
+
+            // dependents die with the mode: mxHybridWrites can't run without
+            // a live payload, so force it off (config + runtime) the moment
+            // Hybrid drops - whether user-toggled or the payload died.
+            if (!hyb && g_cfg.mxHybridWrites)
+            {
+                g_cfg.mxHybridWrites = false;
+                config::Save();
+                Log("[nyx] hybrid writes disabled (payload %s)",
+                    g_cfg.mxHybrid ? "heartbeat lost" : "mode toggled off");
+                if (hybridLost) { Notify("hybrid lost - in-process writes off"); hybridLost = false; }
+            }
         }
 
         bool focused = GameFocused();

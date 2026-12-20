@@ -166,6 +166,30 @@ inline NyxPalette NyxPalette_Ocean() {
         {0.08f,0.14f,0.20f,1.f},
     };
 }
+// nyx vapev4 - faithful port of guis/new.lua's palette:
+//   Main=(26,25,26) bg, panels Dark(Main,0.02), controls Light(Main,0.05),
+//   Text=(200,200,200), dim ~Dark(Text,0.16), toggle-on green (0,0.7,0),
+//   bind chip white@8%, arrows (140,140,140), dividers white@7%
+inline NyxPalette NyxPalette_Vape4() {
+    return {
+        /*bg*/       {0.102f,0.098f,0.102f,1.f}, // (26,25,26)
+        /*bg2*/      {0.082f,0.078f,0.082f,1.f}, // Dark(Main,0.02)
+        /*bg3*/      {0.149f,0.145f,0.149f,1.f}, // Light(Main,0.05)
+        /*accent*/   {0.000f,0.700f,0.000f,1.f}, // vape green
+        /*accentHov*/{0.080f,0.780f,0.080f,1.f},
+        /*accentAct*/{0.000f,0.580f,0.000f,1.f},
+        /*text*/     {0.784f,0.784f,0.784f,1.f}, // (200,200,200)
+        /*textDim*/  {0.549f,0.549f,0.549f,1.f}, // (140,140,140)
+        /*border*/   {0.180f,0.180f,0.180f,1.f},
+        /*green*/    {0.000f,0.700f,0.000f,1.f},
+        /*red*/      {0.980f,0.196f,0.220f,1.f}, // alert (250,50,56)
+        /*yellow*/   {0.925f,0.506f,0.169f,1.f}, // warning (236,129,43)
+        /*header*/   {0.149f,0.145f,0.149f,1.f},
+        /*headerHov*/{0.188f,0.184f,0.188f,1.f}, // Light(Main,0.0875)
+        /*sidebar*/  {0.082f,0.078f,0.082f,1.f},
+    };
+}
+
 // minexe 'Matcha' - cream base, matcha green accent
 inline NyxPalette NyxPalette_Matcha() {
     return {
@@ -219,6 +243,7 @@ inline NyxPalette GetPalette(int theme) {
         case 7: return NyxPalette_Ocean();
         case 8: return NyxPalette_Matcha();
         case 9: return NyxPalette_MatchaUI();
+        case 10: return NyxPalette_Vape4();
     }
 }
 
@@ -238,21 +263,21 @@ inline void DeriveAccent(const ImVec4& base, ImVec4& hov, ImVec4& act) {
 
 inline void ApplyNyxTheme(const NyxPalette& p) {
     ImGuiStyle& s = ImGui::GetStyle();
-    s.WindowRounding    = 10.f;
-    s.ChildRounding     = 8.f;
-    s.FrameRounding     = 5.f;
-    s.GrabRounding      = 5.f;
+    s.WindowRounding    = 6.f;
+    s.ChildRounding     = 5.f;
+    s.FrameRounding     = 4.f;
+    s.GrabRounding      = 4.f;
     s.TabRounding       = 4.f;
-    s.ScrollbarRounding = 6.f;
-    s.PopupRounding     = 6.f;
+    s.ScrollbarRounding = 4.f;
+    s.PopupRounding     = 5.f;
     s.WindowBorderSize  = 1.f;
     s.FrameBorderSize   = 0.f;
-    s.ItemSpacing       = {8.f, 7.f};
+    s.ItemSpacing       = {8.f, 6.f};
     s.ItemInnerSpacing  = {6.f, 4.f};
-    s.FramePadding      = {10.f, 5.f};
+    s.FramePadding      = {9.f, 4.f};
     s.WindowPadding     = {0.f, 0.f}; // menu draws its own padding (sidebar + content child)
     s.IndentSpacing     = 14.f;
-    s.ScrollbarSize     = 8.f;
+    s.ScrollbarSize     = 5.f;  // vape uses ~2px scrollbars
     s.GrabMinSize       = 12.f;
     s.TabBarBorderSize  = 1.f;
 

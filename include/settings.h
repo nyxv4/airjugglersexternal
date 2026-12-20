@@ -113,7 +113,7 @@ struct Settings
 
     // ui
     // 0=midnight 1=incognito 2=neon 3=light 4=vape 5=nyx 6=cherry 7=ocean 8=matcha 9=matcha v2
-    int uiTheme = 5;
+    int uiTheme = 10;
     bool uiAnimations = true;   // allow menu motion and status pulses
     bool uiFade = true;
     bool uiParticles = false;
@@ -346,6 +346,7 @@ struct Settings
     bool  mxViewmodel = false;
     float mxVmForward = 0.f, mxVmRight = 0.f, mxVmUp = 0.f; // tool grip offsets
     bool  mxHybrid = false;        // inject the in-process payload (minexe 'Hybrid Mode')
+    bool  mxHybridWrites = false;  // route hitbox/speed writes through the payload (requires Hybrid)
 };
 
 extern Settings g_cfg;

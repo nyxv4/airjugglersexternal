@@ -82,7 +82,7 @@ static inline float NyxRowH(float minH = 26.f)
     return std::max(minH, ImGui::GetTextLineHeight() + 9.f);
 }
 
-// ── Section header: accent tick + label + rule ─────────────────────────────
+// ── Section header (vapev4 style: dim label + faint rule, no accent tick) ──
 inline void NyxSection(const char* label, const NyxPalette* p = nullptr)
 {
     std::snprintf(g_nyxSection, sizeof(g_nyxSection), "%s", label);
@@ -91,21 +91,21 @@ inline void NyxSection(const char* label, const NyxPalette* p = nullptr)
     float ww = ImGui::GetContentRegionAvail().x;
     float th = ImGui::GetTextLineHeight();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImU32 acc = p ? ImGui::ColorConvertFloat4ToU32(p->accent) : ImGui::GetColorU32(ImGuiCol_CheckMark);
-    ImU32 tcol = p ? ImGui::ColorConvertFloat4ToU32(p->text) : ImGui::GetColorU32(ImGuiCol_Text);
-    ImU32 lcol = p ? ImGui::ColorConvertFloat4ToU32(p->border) : ImGui::GetColorU32(ImGuiCol_Separator);
-    dl->AddRectFilled(pos, { pos.x + 3.f, pos.y + th }, acc, 1.f);
-    float lx = pos.x + 10.f;
+    ImU32 tcol = p ? ImGui::ColorConvertFloat4ToU32(p->textDim) : ImGui::GetColorU32(ImGuiCol_TextDisabled);
+    // vape divider: white line at ~7% alpha
+    ImU32 lcol = IM_COL32(255, 255, 255, 18);
     if (g_nyxFontBold) ImGui::PushFont(g_nyxFontBold);
-    dl->AddText({ lx, pos.y }, tcol, label);
+    dl->AddText({ pos.x, pos.y }, tcol, label);
     if (g_nyxFontBold) ImGui::PopFont();
     ImVec2 tsz = ImGui::CalcTextSize(label);
     float ly = pos.y + th * 0.5f + 1.f;
-    dl->AddLine({ lx + tsz.x + 10.f, ly }, { pos.x + ww, ly }, lcol, 1.f);
+    dl->AddLine({ pos.x + tsz.x + 10.f, ly }, { pos.x + ww, ly }, lcol, 1.f);
     ImGui::Dummy({ ww, th + 6.f });
 }
 
-// ── Toggle: label left (ellipsized/clipped), capsule switch right ──────────
+// ── Toggle: vape module card - the whole row is the toggle; solid green
+// (with Vape's vertical gradient) when on, Light(Main,0.05) card when off.
+// Small capsule on the right keeps the on/off state explicit. ──────────────
 inline bool NyxToggle(const char* label, bool* v, const NyxPalette& p)
 {
     if (!NyxMatches(label)) return false;
@@ -114,29 +114,18 @@ inline bool NyxToggle(const char* label, bool* v, const NyxPalette& p)
 
     ImGuiContext& g = *GImGui;
     const ImGuiID id = win->GetID(label);
-    const float rowH = NyxRowH(26.f);
+    const float rowH = NyxRowH(30.f);
     const float lh = ImGui::GetTextLineHeight();
-    const float sw = 34.f, sh = 19.f, r = sh * 0.5f;
+    const float sw = 30.f, sh = 16.f, r = sh * 0.5f;
     float avail = ImGui::GetContentRegionAvail().x;
+    const bool disabled = (g.CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
 
     char disp[96];
     NyxStripId(label, disp, sizeof(disp));
 
     ImVec2 pos = ImGui::GetCursorScreenPos();
-    float textY = pos.y + (rowH - lh) * 0.5f;
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
-    // label: ellipsize to the space left of the switch, clip to this row
-    char edisp[96];
-    float labelMaxW = std::max(20.f, avail - sw - 16.f);
-    NyxEllipsize(disp, labelMaxW, edisp, sizeof(edisp));
-    dl->PushClipRect({ pos.x, pos.y }, { pos.x + avail - sw - 8.f, pos.y + rowH }, true);
-    dl->AddText({ pos.x, textY },
-                ImGui::ColorConvertFloat4ToU32(*v ? p.text : p.textDim), edisp);
-    dl->PopClipRect();
-
-    // One hit target for both the label and the right-aligned switch.
-    ImVec2 swPos = { pos.x + avail - sw, pos.y + (rowH - sh) * 0.5f };
     char btnId[128];
     std::snprintf(btnId, sizeof(btnId), "##tog_%s", label);
     bool changed = ImGui::InvisibleButton(btnId, { avail, rowH });
@@ -148,18 +137,54 @@ inline bool NyxToggle(const char* label, bool* v, const NyxPalette& p)
     *anim += (target - *anim) * std::min(1.f, ImGui::GetIO().DeltaTime * 14.f);
     float t = *anim;
     if (t < 0.f) t = 0.f; else if (t > 1.f) t = 1.f;
+    if (disabled) t = 0.f;
 
-    ImVec4 offC = p.bg3, onC = p.accent;
-    if (hov) { onC.x = std::min(1.f, onC.x + 0.08f); onC.y = std::min(1.f, onC.y + 0.08f); onC.z = std::min(1.f, onC.z + 0.08f); }
-    ImVec4 trC = { offC.x + (onC.x - offC.x) * t, offC.y + (onC.y - offC.y) * t,
-                   offC.z + (onC.z - offC.z) * t, 1.f };
+    // card: off = Light(Main,0.05) ~ bg3; on = vape green vertical gradient.
+    // vape module rows are flat edge-to-edge - square corners, no radius.
+    const float rad = 0.f;
+    if (t > 0.01f)
+    {
+        ImVec4 onT = p.accent, onB = { p.accent.x * 0.72f, p.accent.y * 0.72f, p.accent.z * 0.72f, 1.f };
+        ImVec4 off = p.bg3;
+        ImVec4 cT = { off.x + (onT.x - off.x) * t, off.y + (onT.y - off.y) * t, off.z + (onT.z - off.z) * t, 1.f };
+        ImVec4 cB = { off.x + (onB.x - off.x) * t, off.y + (onB.y - off.y) * t, off.z + (onB.z - off.z) * t, 1.f };
+        dl->AddRectFilledMultiColor(pos, { pos.x + avail, pos.y + rowH },
+            ImGui::ColorConvertFloat4ToU32(cT), ImGui::ColorConvertFloat4ToU32(cT),
+            ImGui::ColorConvertFloat4ToU32(cB), ImGui::ColorConvertFloat4ToU32(cB));
+    }
+    else
+    {
+        ImVec4 card = p.bg3;
+        if (hov && !disabled) { card.x = std::min(1.f, card.x + 0.035f); card.y = std::min(1.f, card.y + 0.035f); card.z = std::min(1.f, card.z + 0.035f); }
+        dl->AddRectFilled(pos, { pos.x + avail, pos.y + rowH },
+            ImGui::ColorConvertFloat4ToU32(card), rad);
+    }
+
+    // label: white on the green card, dim otherwise (vape text brightens on)
+    char edisp[96];
+    float labelMaxW = std::max(20.f, avail - sw - 22.f);
+    NyxEllipsize(disp, labelMaxW, edisp, sizeof(edisp));
+    float textY = pos.y + (rowH - lh) * 0.5f;
+    ImVec4 tc = { p.textDim.x + (1.f - p.textDim.x) * t,
+                  p.textDim.y + (1.f - p.textDim.y) * t,
+                  p.textDim.z + (1.f - p.textDim.z) * t, disabled ? 0.45f : 1.f };
+    dl->PushClipRect({ pos.x, pos.y }, { pos.x + avail - sw - 14.f, pos.y + rowH }, true);
+    dl->AddText({ pos.x + 10.f, textY }, ImGui::ColorConvertFloat4ToU32(tc), edisp);
+    dl->PopClipRect();
+
+    // capsule switch: white track over the green card, dark track when off
+    ImVec2 swPos = { pos.x + avail - sw - 8.f, pos.y + (rowH - sh) * 0.5f };
+    ImVec4 trOff = { 0.f, 0.f, 0.f, 0.35f };
+    ImVec4 trOn = { 1.f, 1.f, 1.f, 0.92f };
+    ImVec4 trC = { trOff.x + (trOn.x - trOff.x) * t, trOff.y + (trOn.y - trOff.y) * t,
+                   trOff.z + (trOn.z - trOff.z) * t, trOff.w + (trOn.w - trOff.w) * t };
     dl->AddRectFilled(swPos, { swPos.x + sw, swPos.y + sh },
                       ImGui::ColorConvertFloat4ToU32(trC), r);
-    dl->AddRect(swPos, { swPos.x + sw, swPos.y + sh },
-                ImGui::ColorConvertFloat4ToU32(p.border), r, 0, 1.f);
     float kx = swPos.x + r + t * (sw - sh);
     float ky = swPos.y + r;
-    dl->AddCircleFilled({ kx, ky }, r - 3.f, IM_COL32(255, 255, 255, 248));
+    ImU32 knob = *v ? ImGui::ColorConvertFloat4ToU32(p.accent)
+                    : IM_COL32(200, 200, 200, 240);
+    dl->AddCircleFilled({ kx, ky }, r - 3.5f, knob);
 
     return changed;
 }
@@ -202,7 +227,7 @@ static inline void NyxDrawLabel(const char* disp, float labelW)
     (void)NyxRowLabel(disp, labelW);
 }
 
-// ── Label-left slider with right-aligned value ─────────────────────────────
+// ── Label-left slider, vapev4 style: 4px dark track, thin fill, white knob ──
 inline bool NyxSliderFloat(const char* label, float* v, float mn, float mx,
                            const char* fmt = "%.2f")
 {
@@ -214,22 +239,59 @@ inline bool NyxSliderFloat(const char* label, float* v, float mn, float mx,
 
     char buf[40];
     std::snprintf(buf, sizeof(buf), fmt, *v);
-    const float valW = ImGui::CalcTextSize(buf).x + 8.f; // sized, not fixed 58px
+    const float valW = ImGui::CalcTextSize(buf).x + 8.f;
 
-    NyxRowLabel(disp, labelW);
+    ImVec2 rowStart = NyxRowLabel(disp, labelW);
     float sliderW = avail - labelW - valW - ImGui::GetStyle().ItemSpacing.x;
     if (sliderW < 70.f) sliderW = 70.f;
-    ImGui::SetNextItemWidth(sliderW);
-    ImGui::PushID(label);
-    bool r = ImGui::SliderFloat("##sl", v, mn, mx, "");
-    ImGui::PopID();
+
+    const float rowH = ImGui::GetFrameHeight();
+    const float trackH = 4.f;
+    const float knobR = 7.f;
+    ImVec2 tp = { rowStart.x + labelW, rowStart.y + (rowH - trackH) * 0.5f };
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImGuiContext& g = *GImGui;
+    ImGuiWindow* win = ImGui::GetCurrentWindow();
+    const ImGuiID id = win->GetID(label);
+    const bool disabled = (g.CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
+
+    ImGui::InvisibleButton(label, { sliderW, rowH });
+    bool held = ImGui::IsItemActive();
+    bool hov = ImGui::IsItemHovered();
+    bool changed = false;
+    if ((held || (hov && ImGui::IsMouseClicked(0))) && !disabled)
+    {
+        float frac = (ImGui::GetIO().MousePos.x - tp.x) / sliderW;
+        frac = std::clamp(frac, 0.f, 1.f);
+        float nv = mn + frac * (mx - mn);
+        if (nv != *v) { *v = nv; changed = true; }
+    }
+
+    // smooth knob travel (vape tween feel)
+    float norm = (mx > mn) ? (*v - mn) / (mx - mn) : 0.f;
+    norm = std::clamp(norm, 0.f, 1.f);
+    float* anim = ImGui::GetStateStorage()->GetFloatRef(id, norm);
+    *anim += (norm - *anim) * std::min(1.f, ImGui::GetIO().DeltaTime * 18.f);
+    float at = std::clamp(*anim, 0.f, 1.f);
+
+    ImU32 track = ImGui::ColorConvertFloat4ToU32({ 0.f, 0.f, 0.f, 0.45f });
+    ImU32 fill = ImGui::GetColorU32(disabled ? ImGuiCol_TextDisabled : ImGuiCol_CheckMark);
+    dl->AddRectFilled(tp, { tp.x + sliderW, tp.y + trackH }, track, 2.f);
+    float fillW = sliderW * at;
+    if (fillW > 0.5f)
+        dl->AddRectFilled(tp, { tp.x + fillW, tp.y + trackH }, fill, 2.f);
+    float kx = tp.x + fillW;
+    dl->AddCircleFilled({ kx, tp.y + trackH * 0.5f },
+        held ? knobR + 1.f : knobR,
+        IM_COL32(255, 255, 255, disabled ? 110 : 235));
+
     ImGui::SameLine();
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(buf);
-    return r;
+    return changed;
 }
 
-// ── Label-left combo ───────────────────────────────────────────────────────
+// ── Label-left combo (vapev4: dark field, dim text) ────────────────────────
 inline bool NyxCombo(const char* label, int* v, const char* const* items, int count)
 {
     if (!NyxMatches(label)) return false;
@@ -242,7 +304,11 @@ inline bool NyxCombo(const char* label, int* v, const char* const* items, int co
     if (w < 90.f) w = 90.f;
     ImGui::SetNextItemWidth(w);
     ImGui::PushID(label);
+    ImGui::PushStyleColor(ImGuiCol_FrameBg, { 0.f, 0.f, 0.f, 0.35f });
+    ImGui::PushStyleColor(ImGuiCol_FrameBgHovered, { 0.f, 0.f, 0.f, 0.5f });
+    ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
     bool r = ImGui::Combo("##cb", v, items, count);
+    ImGui::PopStyleColor(3);
     ImGui::PopID();
     return r;
 }
@@ -265,22 +331,29 @@ inline bool NyxKeyPicker(const char* id, int* vk, const char* (*vkNameFn)(int),
     else
         std::snprintf(buf, sizeof(buf), "[ %s ]", *vk == 0 ? "NONE" : vkNameFn(*vk));
 
-    if (capturing && p)
+    // vape bind chip: white@8% rect, dim text; green while capturing
+    if (p)
     {
-        ImGui::PushStyleColor(ImGuiCol_Button, p->accent);
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, p->accentHov);
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, p->accentAct);
+        ImVec4 chip = { 1.f, 1.f, 1.f, 0.08f };
+        ImVec4 chipHov = { 1.f, 1.f, 1.f, 0.14f };
+        if (capturing) { chip = p->accent; chipHov = p->accentHov; }
+        ImGui::PushStyleColor(ImGuiCol_Button, chip);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, chipHov);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, chip);
+        ImGui::PushStyleColor(ImGuiCol_Text, capturing ? ImVec4(1, 1, 1, 1)
+            : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
     }
     char btnId[96];
     std::snprintf(btnId, sizeof(btnId), "%s##kp_%s", buf, id);
-    if (ImGui::SmallButton(btnId))
+    bool pressed = ImGui::SmallButton(btnId);
+    if (p) ImGui::PopStyleColor(4);
+    if (pressed)
     {
         s_capturing = id;
         s_armed = false;
     }
     if (capturing)
     {
-        if (p) ImGui::PopStyleColor(3);
         if (!s_armed)
         {
             bool anyDown = false;
@@ -334,7 +407,7 @@ inline bool NyxKeyRow(const char* label, const char* id, int* vk,
     return r;
 }
 
-// ── Button ─────────────────────────────────────────────────────────────────
+// ── Button (vapev4: Light(Main,0.05) bg, Light(Main,0.0875) hover) ─────────
 inline bool NyxButton(const char* label, ImVec2 sz = { 0, 0 }, bool danger = false,
                       const NyxPalette* p = nullptr)
 {
@@ -348,5 +421,13 @@ inline bool NyxButton(const char* label, ImVec2 sz = { 0, 0 }, bool danger = fal
         ImGui::PopStyleColor(2);
         return r;
     }
-    return ImGui::Button(label, sz);
+    if (p)
+    {
+        ImGui::PushStyleColor(ImGuiCol_Button, p->bg3);
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, p->headerHov);
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, p->bg3);
+    }
+    bool r = ImGui::Button(label, sz);
+    if (p) ImGui::PopStyleColor(3);
+    return r;
 }

@@ -167,7 +167,7 @@ bool config::Load(const std::filesystem::path& path)
     if (g_cfg.antiVoidDist > 200.f) g_cfg.antiVoidDist = 200.f;
     g_cfg.streamproof = get("streamproof", "1") == "1";
     g_cfg.menuKey = toInt(get("menu_key", "161"), 161);
-    g_cfg.uiTheme = clampi(toInt(get("ui_theme", "5"), 5), 0, 9);
+    g_cfg.uiTheme = clampi(toInt(get("ui_theme", "10"), 10), 0, 10);
     g_cfg.uiAnimations = get("ui_animations", "1") == "1";
     g_cfg.uiFade = get("ui_fade", "1") == "1";
     g_cfg.uiParticles = get("ui_particles", "0") == "1";
@@ -592,6 +592,7 @@ bool config::Load(const std::filesystem::path& path)
     g_cfg.mxVmRight = toFloat(get("mx_vm_right", "0"), 0.f);
     g_cfg.mxVmUp = toFloat(get("mx_vm_up", "0"), 0.f);
     g_cfg.mxHybrid = get("mx_hybrid", "0") == "1";
+    g_cfg.mxHybridWrites = get("mx_hybrid_writes", "0") == "1";
     return true;
 }
 
@@ -963,6 +964,7 @@ bool config::Save(const std::filesystem::path& path)
     f << "mx_vm_right=" << g_cfg.mxVmRight << "\n";
     f << "mx_vm_up=" << g_cfg.mxVmUp << "\n";
     f << "mx_hybrid=" << g_cfg.mxHybrid << "\n";
+    f << "mx_hybrid_writes=" << g_cfg.mxHybridWrites << "\n";
     f.close();
     return f.good();
 }
