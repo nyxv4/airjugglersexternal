@@ -4668,6 +4668,72 @@ static void DrawKeybindList(const NyxPalette& p)
                g_cfg.keybindLocked, g_cfg.keybindX, g_cfg.keybindY);
 }
 
+// seraph/vape HUD: right-edge column listing every module that's currently
+// enabled. text only, dim, newest modules keep stable positions (a module
+// toggling off must not reshuffle the column mid-fight).
+static void DrawModuleList(ImDrawList* dl, const NyxPalette& p)
+{
+    if (!g_cfg.hudEnabled || !g_cfg.moduleList) return;
+    struct Row { const char* name; bool on; };
+    const Row rows[] = {
+        { "aim assist",    g_cfg.aimbotEnabled },
+        { "kill aura",     g_cfg.killauraEnabled },
+        { "hitbox expander", g_cfg.hitboxEnabled },
+        { "hitreg adjuster", g_cfg.hitfixEnabled },
+        { "trigger assist", g_cfg.triggerAssist },
+        { "velocity",      g_cfg.cvVelOn },
+        { "speed",         g_cfg.moveSpeedOn || g_cfg.cvSpeedOn },
+        { "fly",           g_cfg.flyOn || g_cfg.cvFlyOn },
+        { "spin",          g_cfg.spinOn },
+        { "noclip",        g_cfg.noclipOn },
+        { "infinite jump", g_cfg.infJumpOn },
+        { "float",         g_cfg.floatOn },
+        { "high jump",     g_cfg.cvHighJumpOn },
+        { "long jump",     g_cfg.cvLongJumpOn },
+        { "high tp",       g_cfg.highTpOn },
+        { "mass tp",       g_cfg.massTpOn },
+        { "click tp",      g_cfg.clickTpOn },
+        { "auto clicker",  g_cfg.cvAcOn },
+        { "auto strafe",   g_cfg.autoStrafeOn },
+        { "anti fling",    g_cfg.antiFlingOn },
+        { "anti aim",      g_cfg.antiAimOn },
+        { "kill all",      g_cfg.killAllOn },
+        { "fling",         g_cfg.mxFling },
+        { "freecam",       g_cfg.mxFreecam },
+        { "esp",           g_cfg.espBox || g_cfg.espChams || g_cfg.espSkeleton },
+        { "kit esp",       g_cfg.espKit },
+        { "radar",         g_cfg.espRadar },
+        { "bed esp",       g_cfg.cvBedEsp },
+        { "storage esp",   g_cfg.cvStorageEsp },
+        { "object esp",    g_cfg.objEsp },
+        { "crosshair",     g_cfg.xhOn },
+        { "bed alarm",     g_cfg.mxBedAlarm },
+        { "pearl alert",   g_cfg.mxPearlAlert },
+        { "bed defense",   g_cfg.mxBedDefense },
+        { "inventory esp", g_cfg.mxInventoryEsp },
+        { "anti void",     g_cfg.antiVoid },
+        { "anti afk",      g_cfg.antiAfk },
+        { "auto collect",  g_cfg.mxAutoCollect },
+        { "no fog",        g_cfg.mxNoFog },
+        { "viewmodel",     g_cfg.mxViewmodel },
+        { "fov changer",   g_cfg.customFov },
+        { "streamproof",   g_cfg.streamproof },
+        { "hybrid",        g_cfg.mxHybrid },
+    };
+    float x = (float)g_width - 6.f;
+    float y = g_cfg.mxInfoBar ? 26.f : 8.f;
+    const float lh = ImGui::GetTextLineHeight() + 2.f;
+    ImU32 dim = ImGui::ColorConvertFloat4ToU32(
+        { p.textDim.x, p.textDim.y, p.textDim.z, 0.85f });
+    for (const Row& r : rows)
+    {
+        if (!r.on) continue;
+        ImVec2 ts = ImGui::CalcTextSize(r.name);
+        dl->AddText({ x - ts.x, y }, dim, r.name);
+        y += lh;
+    }
+}
+
 // ----------------------------------------------------------------- menu ---
 static void DrawEspPreview(const NyxPalette& p)
 {
@@ -4755,7 +4821,7 @@ static void DrawEspPreview(const NyxPalette& p)
 static void DrawAimbotTab(const NyxPalette& p)
 {
     NyxSection("ACTIVATION", &p);
-    NyxToggle("Aimbot enabled", &g_cfg.aimbotEnabled, p);
+    NyxToggle("Aimbot enabled", &g_cfg.aimbotEnabled, p, &g_cfg.aimbotKey, VkName);
     ImGui::Indent(12.f);
     if (NyxKeyRow("Key", "aim_key", &g_cfg.aimbotKey, VkName, p)) config::Save();
     NyxCombo("Mode##aimmode", &g_cfg.aimbotMode, kActModes, 3);
@@ -4764,7 +4830,7 @@ static void DrawAimbotTab(const NyxPalette& p)
     ImGui::Unindent(12.f);
 
     NyxSection("KILLAURA", &p);
-    NyxToggle("Killaura", &g_cfg.killauraEnabled, p);
+    NyxToggle("Killaura", &g_cfg.killauraEnabled, p, &g_cfg.killauraKey, VkName);
     ImGui::Indent(12.f);
     ImGui::BeginDisabled(!g_cfg.killauraEnabled);
     if (NyxKeyRow("Key", "ka_key", &g_cfg.killauraKey, VkName, p)) config::Save();
@@ -5049,7 +5115,7 @@ static void DrawVisualsTab(const NyxPalette& p)
 static void DrawHitboxTab(const NyxPalette& p)
 {
     NyxSection("EXPANDER", &p);
-    NyxToggle("Hitbox expander", &g_cfg.hitboxEnabled, p);
+    NyxToggle("Hitbox expander", &g_cfg.hitboxEnabled, p, &g_cfg.hitboxKey, VkName);
     ImGui::Indent(12.f);
     ImGui::BeginDisabled(!g_cfg.hitboxEnabled);
     if (NyxKeyRow("Key", "hbx_key", &g_cfg.hitboxKey, VkName, p)) config::Save();
@@ -5114,14 +5180,14 @@ static void DrawMovementTab(const NyxPalette& p)
     NyxSliderFloat("Jump power", &g_cfg.jumpPower, 0.f, 300.f, "%.0f");
     ImGui::EndDisabled();
     ImGui::Unindent(12.f);
-    NyxToggle("Fly", &g_cfg.flyOn, p);
+    NyxToggle("Fly", &g_cfg.flyOn, p, &g_cfg.flyKey, VkName);
     ImGui::Indent(12.f);
     ImGui::BeginDisabled(!g_cfg.flyOn);
     if (NyxKeyRow("Key", "fly_key", &g_cfg.flyKey, VkName, p)) config::Save();
     NyxSliderFloat("Fly speed", &g_cfg.flySpeed, 5.f, 200.f, "%.0f");
     ImGui::EndDisabled();
     ImGui::Unindent(12.f);
-    NyxToggle("Spin", &g_cfg.spinOn, p);
+    NyxToggle("Spin", &g_cfg.spinOn, p, &g_cfg.spinKey, VkName);
     ImGui::Indent(12.f);
     ImGui::BeginDisabled(!g_cfg.spinOn);
     if (NyxKeyRow("Key", "spin_key", &g_cfg.spinKey, VkName, p)) config::Save();
@@ -5221,7 +5287,7 @@ static void DrawExploitsTab(const NyxPalette& p)
     ImGui::EndDisabled();
     ImGui::Unindent(12.f);
     NyxToggle("Unfair (loop behind target)", &g_cfg.unfairOn, p);
-    NyxToggle("Mass TP (pull enemies)", &g_cfg.massTpOn, p);
+    NyxToggle("Mass TP (pull enemies)", &g_cfg.massTpOn, p, &g_cfg.massTpKey, VkName);
     ImGui::Indent(12.f);
     ImGui::BeginDisabled(!g_cfg.massTpOn);
     if (NyxKeyRow("Key##mtp", "mtp_key", &g_cfg.massTpKey, VkName, p)) config::Save();
@@ -5241,7 +5307,7 @@ static void DrawExploitsTab(const NyxPalette& p)
     NyxSliderFloat("Max dist##ctp", &g_cfg.clickTpDist, 50.f, 2000.f, "%.0f st");
     ImGui::EndDisabled();
     ImGui::Unindent(12.f);
-    NyxToggle("High TP loop", &g_cfg.highTpOn, p);
+    NyxToggle("High TP loop", &g_cfg.highTpOn, p, &g_cfg.highTpKey, VkName);
     ImGui::Indent(12.f);
     ImGui::BeginDisabled(!g_cfg.highTpOn);
     if (NyxKeyRow("Key##htp", "htp_key", &g_cfg.highTpKey, VkName, p)) config::Save();
@@ -5253,7 +5319,7 @@ static void DrawExploitsTab(const NyxPalette& p)
     ImGui::Unindent(12.f);
 
     NyxSection("PHYSICS", &p);
-    NyxToggle("Noclip", &g_cfg.noclipOn, p);
+    NyxToggle("Noclip", &g_cfg.noclipOn, p, &g_cfg.noclipKey, VkName);
     ImGui::Indent(12.f);
     ImGui::BeginDisabled(!g_cfg.noclipOn);
     if (NyxKeyRow("Key##nc", "nc_key", &g_cfg.noclipKey, VkName, p)) config::Save();
@@ -5261,7 +5327,7 @@ static void DrawExploitsTab(const NyxPalette& p)
     NyxSliderFloat("Speed mult##nc", &g_cfg.noclipSpeed, 0.5f, 5.f, "%.1fx");
     ImGui::EndDisabled();
     ImGui::Unindent(12.f);
-    NyxToggle("Infinite jump", &g_cfg.infJumpOn, p);
+    NyxToggle("Infinite jump", &g_cfg.infJumpOn, p, &g_cfg.infJumpKey, VkName);
     ImGui::Indent(12.f);
     ImGui::BeginDisabled(!g_cfg.infJumpOn);
     if (NyxKeyRow("Key##ij", "ij_key", &g_cfg.infJumpKey, VkName, p)) config::Save();
@@ -5269,7 +5335,7 @@ static void DrawExploitsTab(const NyxPalette& p)
     NyxSliderFloat("Height##ij", &g_cfg.infJumpHeight, 20.f, 200.f, "%.0f");
     ImGui::EndDisabled();
     ImGui::Unindent(12.f);
-    NyxToggle("Float", &g_cfg.floatOn, p);
+    NyxToggle("Float", &g_cfg.floatOn, p, &g_cfg.floatKey, VkName);
     ImGui::Indent(12.f);
     ImGui::BeginDisabled(!g_cfg.floatOn);
     if (NyxKeyRow("Key##fl", "fl_key", &g_cfg.floatKey, VkName, p)) config::Save();
@@ -5801,6 +5867,7 @@ static void DrawConfigTab(const NyxPalette& p)
     ImGui::Indent(12.f);
     ImGui::BeginDisabled(!g_cfg.hudEnabled);
     NyxToggle("Watermark (top-right)", &g_cfg.watermark, p);
+    NyxToggle("Active module list (right edge)", &g_cfg.moduleList, p);
     NyxSection("BINDS", &p);
     NyxToggle("Show keybind list", &g_cfg.keybindList, p);
     ImGui::BeginDisabled(!g_cfg.keybindList);
@@ -6817,6 +6884,7 @@ void Overlay::Run()
         const auto menuPalette = CurrentPalette();
         DrawMenu(menuPalette);
         DrawKeybindList(menuPalette);
+        DrawModuleList(bg, menuPalette);
         DrawInfoBar(bg);
 
         ImGui::Render();

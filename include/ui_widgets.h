@@ -103,10 +103,20 @@ inline void NyxSection(const char* label, const NyxPalette* p = nullptr)
     ImGui::Dummy({ ww, th + 6.f });
 }
 
+// fwd decls used by the toggle's optional bind chip
+inline bool NyxKeyPicker(const char* id, int* vk, const char* (*vkNameFn)(int),
+                         const NyxPalette* p = nullptr);
+static inline const char* NyxVkNameFallback(int vk)
+{
+    static char b[8]; std::snprintf(b, sizeof(b), "0x%02X", vk); return b;
+}
+
 // ── Toggle: vape module card - the whole row is the toggle; solid green
 // (with Vape's vertical gradient) when on, Light(Main,0.05) card when off.
 // Small capsule on the right keeps the on/off state explicit. ──────────────
-inline bool NyxToggle(const char* label, bool* v, const NyxPalette& p)
+inline bool NyxToggle(const char* label, bool* v, const NyxPalette& p,
+                      int* bindKey = nullptr,
+                      const char* (*vkNameFn)(int) = nullptr)
 {
     if (!NyxMatches(label)) return false;
     ImGuiWindow* win = ImGui::GetCurrentWindow();
@@ -126,11 +136,28 @@ inline bool NyxToggle(const char* label, bool* v, const NyxPalette& p)
     ImVec2 pos = ImGui::GetCursorScreenPos();
     ImDrawList* dl = ImGui::GetWindowDrawList();
 
+    // seraph/vape flow: right-click a module card to reveal its bind chip,
+    // click the chip, then press a key. chip state lives in the storage int
+    // next to the toggle id so it persists while the card stays visible.
+    bool bindShown = false;
+    if (bindKey)
+    {
+        int* flag = ImGui::GetStateStorage()->GetIntRef(id + 1, 0);
+        // declared here; toggled after the invisible button is processed
+        bindShown = (*flag != 0);
+    }
+
     char btnId[128];
     std::snprintf(btnId, sizeof(btnId), "##tog_%s", label);
     bool changed = ImGui::InvisibleButton(btnId, { avail, rowH });
     bool hov = ImGui::IsItemHovered();
     if (changed) *v = !*v;
+    if (bindKey && ImGui::IsItemClicked(ImGuiMouseButton_Right))
+    {
+        int* flag = ImGui::GetStateStorage()->GetIntRef(id + 1, 0);
+        *flag = !*flag;
+        bindShown = (*flag != 0);
+    }
 
     float* anim = ImGui::GetStateStorage()->GetFloatRef(id, *v ? 1.f : 0.f);
     float target = *v ? 1.f : 0.f;
@@ -161,14 +188,15 @@ inline bool NyxToggle(const char* label, bool* v, const NyxPalette& p)
     }
 
     // label: white on the green card, dim otherwise (vape text brightens on)
+    const float chipW = (bindKey && bindShown) ? 72.f : 0.f;
     char edisp[96];
-    float labelMaxW = std::max(20.f, avail - sw - 22.f);
+    float labelMaxW = std::max(20.f, avail - sw - 22.f - chipW);
     NyxEllipsize(disp, labelMaxW, edisp, sizeof(edisp));
     float textY = pos.y + (rowH - lh) * 0.5f;
     ImVec4 tc = { p.textDim.x + (1.f - p.textDim.x) * t,
                   p.textDim.y + (1.f - p.textDim.y) * t,
                   p.textDim.z + (1.f - p.textDim.z) * t, disabled ? 0.45f : 1.f };
-    dl->PushClipRect({ pos.x, pos.y }, { pos.x + avail - sw - 14.f, pos.y + rowH }, true);
+    dl->PushClipRect({ pos.x, pos.y }, { pos.x + avail - sw - 14.f - chipW, pos.y + rowH }, true);
     dl->AddText({ pos.x + 10.f, textY }, ImGui::ColorConvertFloat4ToU32(tc), edisp);
     dl->PopClipRect();
 
@@ -185,6 +213,22 @@ inline bool NyxToggle(const char* label, bool* v, const NyxPalette& p)
     ImU32 knob = *v ? ImGui::ColorConvertFloat4ToU32(p.accent)
                     : IM_COL32(200, 200, 200, 240);
     dl->AddCircleFilled({ kx, ky }, r - 3.5f, knob);
+
+    // bind chip floats left of the capsule when right-click revealed it
+    if (bindKey && bindShown)
+    {
+        ImVec2 post = ImGui::GetCursorScreenPos();
+        ImGui::SetCursorScreenPos({ pos.x + avail - sw - 8.f - chipW - 4.f,
+                                    pos.y + (rowH - lh) * 0.5f - 4.f });
+        ImGui::PushID(id);
+        char kid[64];
+        std::snprintf(kid, sizeof(kid), "cardbind_%s", label);
+        if (NyxKeyPicker(kid, bindKey,
+                         vkNameFn ? vkNameFn : NyxVkNameFallback, &p))
+            changed = true; // callers treat 'changed' as save-worthy
+        ImGui::PopID();
+        ImGui::SetCursorScreenPos(post);
+    }
 
     return changed;
 }
@@ -315,7 +359,7 @@ inline bool NyxCombo(const char* label, int* v, const char* const* items, int co
 
 // ── Key picker ─────────────────────────────────────────────────────────────
 inline bool NyxKeyPicker(const char* id, int* vk, const char* (*vkNameFn)(int),
-                         const NyxPalette* p = nullptr)
+                         const NyxPalette* p)
 {
     if (!NyxMatches(id)) return false;
     static const char* s_capturing = nullptr;

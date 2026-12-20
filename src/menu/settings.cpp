@@ -208,6 +208,7 @@ bool config::Load(const std::filesystem::path& path)
     g_cfg.hudEnabled = get("hud_enabled", "1") == "1";
     g_cfg.watermark = get("watermark", "1") == "1";
     g_cfg.keybindList = get("keybind_list", "1") == "1";
+    g_cfg.moduleList = get("module_list", "1") == "1";
     g_cfg.keybindLocked = get("keybind_locked", "1") == "1";
     g_cfg.keybindActiveOnly = get("keybind_active_only", "0") == "1";
     g_cfg.keybindX = nyx::ui::Position(get("keybind_x", "0"));
@@ -707,6 +708,7 @@ bool config::Save(const std::filesystem::path& path)
     f << "hud_enabled=" << g_cfg.hudEnabled << "\n";
     f << "watermark=" << g_cfg.watermark << "\n";
     f << "keybind_list=" << g_cfg.keybindList << "\n";
+    f << "module_list=" << g_cfg.moduleList << "\n";
     f << "keybind_locked=" << g_cfg.keybindLocked << "\n";
     f << "keybind_active_only=" << g_cfg.keybindActiveOnly << "\n";
     f << "keybind_x=" << g_cfg.keybindX << "\n";

@@ -130,6 +130,7 @@ struct Settings
     bool keybindList = true;
     bool keybindLocked = true;
     bool keybindActiveOnly = false;
+    bool moduleList = true;         // right-edge list of active modules (vape)
     float keybindX = 0.f, keybindY = 0.f; // fraction of available travel
     float uiScale = 1.f;        // imgui font/global scale
     // movement suite (humanoid writes - originals restored on disable)
