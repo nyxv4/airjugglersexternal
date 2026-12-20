@@ -233,6 +233,179 @@ inline bool NyxToggle(const char* label, bool* v, const NyxPalette& p,
     return changed;
 }
 
+// ── min.exe option toggle: plain row, label left, mini capsule right ───────
+// used inside expanded module bodies where a full module card is too heavy
+inline bool NyxOptToggle(const char* label, bool* v, const NyxPalette& p)
+{
+    if (!NyxMatches(label)) return false;
+    ImGuiWindow* win = ImGui::GetCurrentWindow();
+    if (win->SkipItems) return false;
+    ImGuiContext& g = *GImGui;
+    const float rowH = NyxRowH(20.f);
+    const float lh = ImGui::GetTextLineHeight();
+    const float sw = 26.f, sh = 14.f, r = sh * 0.5f;
+    float avail = ImGui::GetContentRegionAvail().x;
+    const bool disabled = (g.CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
+
+    char disp[96];
+    NyxStripId(label, disp, sizeof(disp));
+    ImVec2 pos = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+
+    char btnId[128];
+    std::snprintf(btnId, sizeof(btnId), "##opt_%s", label);
+    bool changed = ImGui::InvisibleButton(btnId, { avail, rowH });
+    bool hov = ImGui::IsItemHovered();
+    if (changed) *v = !*v;
+
+    if (hov && !disabled)
+        dl->AddRectFilled(pos, { pos.x + avail, pos.y + rowH },
+            IM_COL32(255, 255, 255, 10), 3.f);
+    ImVec4 tc = { p.textDim.x + (1.f - p.textDim.x) * (*v ? 1.f : 0.6f),
+                  p.textDim.y + (1.f - p.textDim.y) * (*v ? 1.f : 0.6f),
+                  p.textDim.z + (1.f - p.textDim.z) * (*v ? 1.f : 0.6f),
+                  disabled ? 0.45f : 1.f };
+    dl->AddText({ pos.x + 4.f, pos.y + (rowH - lh) * 0.5f },
+                ImGui::ColorConvertFloat4ToU32(tc), disp);
+
+    ImVec2 swPos = { pos.x + avail - sw - 4.f, pos.y + (rowH - sh) * 0.5f };
+    ImVec4 trOff = { 0.f, 0.f, 0.f, 0.4f };
+    ImVec4 trOn = { 0.45f, 0.47f, 0.85f, 1.f }; // min.exe periwinkle
+    ImVec4 trC = *v ? trOn : trOff;
+    dl->AddRectFilled(swPos, { swPos.x + sw, swPos.y + sh },
+                      ImGui::ColorConvertFloat4ToU32(trC), r);
+    float kx = swPos.x + r + (*v ? (sw - sh) : 0.f);
+    dl->AddCircleFilled({ kx, swPos.y + r }, r - 3.f,
+                        IM_COL32(240, 240, 245, disabled ? 110 : 240));
+    return changed;
+}
+
+// ── min.exe module row: the whole row is the module. Click toggles, the ⋮
+// grip (or click for option-less bools) expands options inline. Right side:
+// status text, key chip, grip dots. Enabled = periwinkle fill. ──────────────
+struct NyxModOpts
+{
+    int* bindKey = nullptr;
+    const char* (*vkNameFn)(int) = nullptr;
+    const char* status = nullptr;   // dim text before the chip ('found', ...)
+    const char* tip = nullptr;      // hover tooltip
+    bool expandable = true;         // draw the ⋮ grip / allow expansion
+    bool defaultExpanded = false;   // start expanded (for pure panels)
+    bool* changed = nullptr;        // out: on-state or bind changed this frame
+};
+
+inline bool NyxModuleRow(const char* label, bool* on, const NyxPalette& p,
+                         const NyxModOpts& o = {})
+{
+    const bool searching = NyxSearchActive();
+    if (!NyxMatches(label) && !searching) return false;
+    ImGuiWindow* win = ImGui::GetCurrentWindow();
+    if (win->SkipItems) return false;
+    ImGuiContext& g = *GImGui;
+    const ImGuiID id = win->GetID(label);
+    const float rowH = NyxRowH(24.f);
+    const float lh = ImGui::GetTextLineHeight();
+    float avail = ImGui::GetContentRegionAvail().x;
+    const bool disabled = (g.CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
+
+    ImGuiStorage* st = ImGui::GetStateStorage();
+    int* expF = st->GetIntRef(id + 7, o.defaultExpanded ? 1 : 0);
+    int* bindF = o.bindKey ? st->GetIntRef(id + 8, 0) : nullptr;
+    bool expanded = *expF != 0;
+    bool bindShown = bindF && *bindF != 0;
+    const bool showChip = o.bindKey && (*o.bindKey != 0 || bindShown);
+
+    ImVec2 pos = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float gripW = o.expandable ? 18.f : 4.f;
+
+    char btnId[128];
+    std::snprintf(btnId, sizeof(btnId), "##mod_%s", label);
+    ImGui::InvisibleButton(btnId, { avail - gripW, rowH });
+    bool hov = ImGui::IsItemHovered();
+    if (bindF && ImGui::IsItemClicked(ImGuiMouseButton_Right))
+    { *bindF = !*bindF; bindShown = *bindF != 0; }
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Left))
+    {
+        if (on) { *on = !*on; if (o.changed) *o.changed = true; }
+        else if (o.expandable) { *expF = !*expF; expanded = *expF != 0; }
+    }
+    ImVec2 post = ImGui::GetCursorScreenPos();
+    if (o.expandable)
+    {
+        ImGui::SetCursorScreenPos({ pos.x + avail - gripW, pos.y });
+        char eid[160];
+        std::snprintf(eid, sizeof(eid), "##mgrip_%s", label);
+        if (ImGui::InvisibleButton(eid, { gripW, rowH }))
+        { *expF = !*expF; expanded = *expF != 0; }
+        if (ImGui::IsItemHovered()) hov = true;
+        ImGui::SetCursorScreenPos(post);
+    }
+    if (hov && o.tip) ImGui::SetTooltip("%s", o.tip);
+
+    const bool on2 = on && *on;
+    // row bg: enabled -> min.exe periwinkle, else hover tint
+    if (on2)
+        dl->AddRectFilled(pos, { pos.x + avail, pos.y + rowH },
+                          IM_COL32(0x74, 0x78, 0xd6, 255), 3.f);
+    else if (hov && !disabled)
+        dl->AddRectFilled(pos, { pos.x + avail, pos.y + rowH },
+                          IM_COL32(255, 255, 255, 12), 3.f);
+
+    // name
+    char disp[96];
+    NyxStripId(label, disp, sizeof(disp));
+    ImVec4 tc = on2 ? ImVec4(1.f, 1.f, 1.f, 1.f)
+                    : ImVec4(0.78f, 0.78f, 0.80f, disabled ? 0.45f : 1.f);
+    float rightW = gripW + (showChip ? 66.f : 0.f) +
+                   (o.status ? ImGui::CalcTextSize(o.status).x + 6.f : 0.f);
+    char edisp[96];
+    NyxEllipsize(disp, std::max(20.f, avail - rightW - 12.f), edisp, sizeof(edisp));
+    dl->AddText({ pos.x + 8.f, pos.y + (rowH - lh) * 0.5f },
+                ImGui::ColorConvertFloat4ToU32(tc), edisp);
+
+    // status text (dim, e.g. 'found' / 'finding' / 'swinging at x')
+    if (o.status && o.status[0])
+    {
+        ImVec2 ss = ImGui::CalcTextSize(o.status);
+        dl->AddText({ pos.x + avail - gripW - (showChip ? 66.f : 0.f) - ss.x - 6.f,
+                      pos.y + (rowH - lh) * 0.5f },
+                    ImGui::ColorConvertFloat4ToU32({ 0.62f, 0.62f, 0.66f, 0.9f }),
+                    o.status);
+    }
+
+    // grip: three vertical dots (min.exe ⋮)
+    if (o.expandable)
+    {
+        float gx = pos.x + avail - gripW * 0.5f;
+        float gy = pos.y + rowH * 0.5f;
+        ImU32 gc = IM_COL32(190, 190, 200, expanded ? 230 : 120);
+        dl->AddCircleFilled({ gx, gy - 5.f }, 1.4f, gc);
+        dl->AddCircleFilled({ gx, gy }, 1.4f, gc);
+        dl->AddCircleFilled({ gx, gy + 5.f }, 1.4f, gc);
+    }
+
+    // key chip (always visible once bound, like min.exe; right-click reveals
+    // the capture chip when unbound)
+    if (showChip)
+    {
+        ImGui::SetCursorScreenPos({ pos.x + avail - gripW - 64.f,
+                                    pos.y + (rowH - lh) * 0.5f - 4.f });
+        ImGui::PushID(id);
+        char kid[160];
+        std::snprintf(kid, sizeof(kid), "rowbind_%s", label);
+        if (NyxKeyPicker(kid, o.bindKey,
+                         o.vkNameFn ? o.vkNameFn : NyxVkNameFallback, &p))
+            if (o.changed) *o.changed = true;
+        ImGui::PopID();
+        ImGui::SetCursorScreenPos(post);
+    }
+
+    if (expanded || searching)
+        std::snprintf(g_nyxSection, sizeof(g_nyxSection), "%s", disp);
+    return expanded || searching;
+}
+
 // ── Label column width ─────────────────────────────────────────────────────
 // Sized to the actual label at the current font scale (v52 used a fixed
 // 132px column in places, which clipped long labels at scale > 1).

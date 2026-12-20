@@ -4817,174 +4817,443 @@ static void DrawEspPreview(const NyxPalette& p)
 
     ImGui::EndChild();
 }
+// -------------------------------------------------- module palette (min.exe)
+// min.exe layout: a slim dock on the left opens one floating window per
+// category. Each window is a column of module rows - click toggles the
+// module, the :: grip (or a click on option-less headers) expands the
+// module's options inline, and bound keys show as chips on the row.
+// Status text ('tracking', 'swinging at x') rides the row like min.exe's
+// 'found' / 'finding' markers.
 
-static void DrawAimbotTab(const NyxPalette& p)
+static const char* const kCats[] = { "Combat", "Blatant", "Render", "World",
+                                     "Utility", "Players", "Settings" };
+constexpr int kNumCats = 7;
+static bool s_catOpen[kNumCats] = { true, false, false, false, false, false, false };
+static bool s_catPosed[kNumCats] = {};
+
+// periwinkle blue min.exe paints enabled module rows with
+static inline ImU32 MinRowOn() { return IM_COL32(0x74, 0x78, 0xd6, 255); }
+
+static const char* AimStatus()
 {
-    NyxSection("ACTIVATION", &p);
-    NyxToggle("Aimbot enabled", &g_cfg.aimbotEnabled, p, &g_cfg.aimbotKey, VkName);
-    ImGui::Indent(12.f);
-    if (NyxKeyRow("Key", "aim_key", &g_cfg.aimbotKey, VkName, p)) config::Save();
-    NyxCombo("Mode##aimmode", &g_cfg.aimbotMode, kActModes, 3);
-    if (g_cfg.aimbotMode == 1)
-        ImGui::TextDisabled("Press %s to toggle aimbot", VkName(g_cfg.aimbotKey));
-    ImGui::Unindent(12.f);
+    if (!g_cfg.aimbotEnabled) return nullptr;
+    if (g_aimbotHadTarget) return "tracking";
+    if (g_aimbotActive) return "scanning";
+    return nullptr;
+}
+static const char* KaStatus()
+{
+    if (!g_cfg.killauraEnabled || g_kaWhy.empty()) return nullptr;
+    return g_kaWhy.c_str();
+}
+static const char* HbxStatus()
+{
+    if (!g_cfg.hitboxEnabled) return nullptr;
+    return g_hitboxActive ? "expanding" : nullptr;
+}
 
-    NyxSection("KILLAURA", &p);
-    NyxToggle("Killaura", &g_cfg.killauraEnabled, p, &g_cfg.killauraKey, VkName);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.killauraEnabled);
-    if (NyxKeyRow("Key", "ka_key", &g_cfg.killauraKey, VkName, p)) config::Save();
-    NyxCombo("Mode##kamode", &g_cfg.killauraMode, kActModes, 3);
-    NyxSliderFloat("Hitreg range##ka", &g_cfg.killauraRange, 5.f, 60.f, "%.0f st");
-    NyxSliderFloat("FOV##ka", &g_cfg.killauraFov, 40.f, 900.f, "%.0f px");
-    NyxSliderFloat("CPS##ka", &g_cfg.killauraCps, 1.f, 20.f, "%.0f");
-    NyxToggle("Auto aim", &g_cfg.killauraAutoAim, p);
-    NyxToggle("Team check (ka)", &g_cfg.killauraTeamCheck, p);
-    NyxToggle("Health check (ka)", &g_cfg.killauraHealthCheck, p);
-    NyxToggle("Wall check (ka)", &g_cfg.killauraWallCheck, p);
-    // catvape/minexe killaura options
-    NyxSliderFloat("Swing range##ka", &g_cfg.kaSwingRange, 5.f, 30.f, "%.0f st");
-    NyxSliderFloat("Attack range##ka", &g_cfg.kaAttackRange, 5.f, 30.f, "%.0f st");
-    NyxSliderFloat("Max angle##ka", &g_cfg.kaMaxAngle, 30.f, 360.f, "%.0f deg");
+// ---------------------------------------------------------------- combat --
+static void CatCombat(const NyxPalette& p)
+{
+    if (NyxModuleRow("AimAssist", &g_cfg.aimbotEnabled, p,
+            { &g_cfg.aimbotKey, VkName, AimStatus(),
+              "Smooth-aims your crosshair at the best target while the key is held." }))
     {
-        float mt = (float)g_cfg.kaMaxTargets;
-        if (NyxSliderFloat("Max targets##ka", &mt, 1.f, 10.f, "%.0f"))
-            g_cfg.kaMaxTargets = (int)mt;
+        NyxCombo("Bind mode##aimmode", &g_cfg.aimbotMode, kActModes, 3);
+        if (g_cfg.aimbotMode == 1)
+            ImGui::TextDisabled("Press %s to toggle aimbot", VkName(g_cfg.aimbotKey));
+        NyxOptToggle("Use FOV", &g_cfg.aimbotUseFov, p);
+        ImGui::BeginDisabled(!g_cfg.aimbotUseFov);
+        NyxSliderFloat("FOV##aim", &g_cfg.aimbotFov, 10.f, 500.f, "%.0f px");
+        ImGui::EndDisabled();
+        NyxOptToggle("Draw FOV circle", &g_cfg.aimbotDrawFov, p);
+        ImGui::BeginDisabled(!g_cfg.aimbotDrawFov);
+        const char* fcols[] = { "Accent", "White", "Black" };
+        NyxCombo("FOV color##fc", &g_cfg.aimbotFovColor, fcols, 3);
+        ImGui::EndDisabled();
+        NyxSliderFloat("Range##aim", &g_cfg.aimbotRange, 5.f, 200.f, "%.0f st");
+        const char* sortModes[] = { "Crosshair FOV", "Nearest", "Lowest HP", "None" };
+        NyxCombo("Priority##sort", &g_cfg.aimbotSort, sortModes, 4);
+        const char* aimParts[] = { "Head", "Upper Torso", "Root Part", "Closest limb" };
+        NyxCombo("Aim part##aimp", &g_cfg.aimbotPart, aimParts, 4);
+        const char* aimMethods[] = { "Mouse move", "Camera write" };
+        NyxCombo("Method##aimmeth", &g_cfg.aimbotMethod, aimMethods, 2);
+        const char* aimCurves[] = { "Linear", "Ease-out", "Ease-in" };
+        NyxCombo("Curve##aimc", &g_cfg.aimbotCurve, aimCurves, 3);
+        const char* aimPaths[] = { "Straight", "Arc", "Sine wave" };
+        NyxCombo("Path##aimpa", &g_cfg.aimbotPath, aimPaths, 3);
+        ImGui::BeginDisabled(g_cfg.aimbotPath == 0);
+        NyxSliderFloat("Path strength", &g_cfg.aimbotPathInt, 0.f, 1.f, "%.2f");
+        ImGui::EndDisabled();
+        NyxOptToggle("Sticky aim", &g_cfg.aimbotSticky, p);
+        NyxOptToggle("Min distance", &g_cfg.aimbotMinDistOn, p);
+        ImGui::BeginDisabled(!g_cfg.aimbotMinDistOn);
+        NyxSliderFloat("Min studs##aimd", &g_cfg.aimbotMinDist, 0.f, 50.f, "%.0f st");
+        ImGui::EndDisabled();
+        NyxOptToggle("Smoothing", &g_cfg.aimbotSmoothing, p);
+        const char* smoothModes[] = { "Exponential", "Linear step", "Ease-out" };
+        NyxCombo("Smooth mode##smode", &g_cfg.aimbotSmoothMode, smoothModes, 3);
+        ImGui::BeginDisabled(!g_cfg.aimbotSmoothing || g_cfg.aimbotSmoothMode == 1);
+        NyxSliderFloat("Smooth X", &g_cfg.aimbotSmoothX, 0.01f, 1.f, "%.2f");
+        NyxSliderFloat("Smooth Y", &g_cfg.aimbotSmoothY, 0.01f, 1.f, "%.2f");
+        ImGui::EndDisabled();
+        ImGui::BeginDisabled(g_cfg.aimbotSmoothMode != 1);
+        NyxSliderFloat("Max step##maxstep", &g_cfg.aimbotMaxStep, 2.f, 120.f, "%.0f px");
+        ImGui::EndDisabled();
+        if (g_cfg.aimbotSmoothMode == 1)
+            ImGui::TextDisabled("Linear: moves at most Max step px/frame toward target.");
+        else if (g_cfg.aimbotSmoothMode == 2)
+            ImGui::TextDisabled("Ease-out: full pull far away, gentler up close.");
+        else
+            ImGui::TextDisabled("Exponential: frame-rate independent pull.");
+        NyxSliderFloat("Aim speed", &g_cfg.aimbotSpeed, 0.1f, 5.f, "%.1fx");
+        NyxSliderFloat("Deadzone##dz", &g_cfg.aimbotDeadzone, 0.f, 15.f, "%.0f px");
+        NyxOptToggle("Stabilization", &g_cfg.aimbotStab, p);
+        ImGui::BeginDisabled(!g_cfg.aimbotStab);
+        NyxSliderFloat("Strength##stab", &g_cfg.aimbotStabStr, 0.05f, 1.f, "%.2f");
+        ImGui::EndDisabled();
+        NyxOptToggle("Speed stabilization", &g_cfg.aimbotSpeedStab, p);
+        ImGui::BeginDisabled(!g_cfg.aimbotSpeedStab);
+        NyxSliderFloat("Amount##sstab", &g_cfg.aimbotStabSpeed, 0.1f, 5.f, "%.1f");
+        ImGui::EndDisabled();
+        NyxOptToggle("DPI restrictor", &g_cfg.aimbotDpiRestrict, p);
+        ImGui::BeginDisabled(!g_cfg.aimbotDpiRestrict);
+        NyxSliderFloat("DPI##aimdpi", &g_cfg.aimbotDpiValue, 100.f, 3200.f, "%.0f");
+        ImGui::EndDisabled();
+        NyxOptToggle("Humanized aim", &g_cfg.aimbotHuman, p);
+        NyxOptToggle("Shake", &g_cfg.aimbotShake, p);
+        ImGui::BeginDisabled(!g_cfg.aimbotShake);
+        const char* shakeModes[] = { "Figure-8", "Random", "Drift" };
+        NyxCombo("Shake mode##shmode", &g_cfg.aimbotShakeMode, shakeModes, 3);
+        NyxSliderFloat("Shake X", &g_cfg.aimbotShakeX, 0.f, 10.f, "%.1f");
+        NyxSliderFloat("Shake Y", &g_cfg.aimbotShakeY, 0.f, 10.f, "%.1f");
+        NyxSliderFloat("Shake speed##shspeed", &g_cfg.aimbotShakeSpeed, 0.1f, 4.f, "%.1fx");
+        NyxSliderFloat("Shake smoothing##shsmooth", &g_cfg.aimbotShakeSmooth, 0.f, 0.95f, "%.2f");
+        NyxSliderFloat("Shake amount##shamt", &g_cfg.aimbotShakeAmt, 0.1f, 3.f, "%.2fx");
+        ImGui::EndDisabled();
+        NyxOptToggle("Prediction", &g_cfg.aimbotPrediction, p);
+        ImGui::BeginDisabled(!g_cfg.aimbotPrediction);
+        NyxSliderFloat("Lead ms", &g_cfg.aimbotPredMs, 0.f, 400.f, "%.0f ms");
+        NyxOptToggle("Drop compensation", &g_cfg.aimbotDropComp, p);
+        ImGui::EndDisabled();
+        NyxOptToggle("Raycast debug ray", &g_cfg.aimbotRaycast, p);
+        ImGui::Separator();
+        NyxOptToggle("Team check (aim)", &g_cfg.aimbotTeamCheck, p);
+        NyxOptToggle("Knock check", &g_cfg.aimbotKnockCheck, p);
+        NyxOptToggle("Health check", &g_cfg.aimbotHealthCheck, p);
+        NyxOptToggle("Range check", &g_cfg.aimbotRangeCheck, p);
+        NyxOptToggle("Wall check", &g_cfg.aimbotWallCheck, p);
+        NyxOptToggle("Ignore invisible", &g_cfg.aimbotInvisCheck, p);
+        NyxOptToggle("Ignore forcefield", &g_cfg.aimbotFfCheck, p);
+        ImGui::Spacing();
     }
-    NyxSliderFloat("CPS min##ka", &g_cfg.kaCpsMin, 1.f, 20.f, "%.0f");
-    NyxSliderFloat("CPS max##ka", &g_cfg.kaCpsMax, 1.f, 20.f, "%.0f");
-    const char* kaTargets[] = { "Distance", "Health" };
-    NyxCombo("Target mode##ka", &g_cfg.kaTargetMode, kaTargets, 2);
-    NyxSliderFloat("Air hit chance##ka", &g_cfg.kaAirHitChance, 0.f, 100.f, "%.0f%%");
-    const char* kaSwings[] = { "Normal", "Swing only", "No swing" };
-    NyxCombo("Swing mode##ka", &g_cfg.kaSwingMode, kaSwings, 3);
-    NyxToggle("Require left mouse", &g_cfg.kaRequireMouse, p);
-    NyxToggle("Face target (ka)", &g_cfg.kaFaceTarget, p);
-    NyxToggle("Limit to items", &g_cfg.kaLimitToItems, p);
-    NyxToggle("Target NPCs", &g_cfg.kaTargetNpcs, p);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    ImGui::TextDisabled("Snaps to the best target in range/FOV and clicks");
-    ImGui::TextDisabled("only once the crosshair is actually on them.");
-    if (g_cfg.killauraEnabled)
+
+    if (NyxModuleRow("Triggerbot", &g_cfg.triggerAssist, p,
+            { nullptr, nullptr, g_cfg.triggerAssist ? "armed" : nullptr,
+              "Clicks for you while the crosshair is over an enemy." }))
     {
-        ImGui::TextDisabled("[i] killaura: %llu sent, %d clicks (last 10s), delay %.0f ms",
-            (unsigned long long)g_kaSent, (int)g_kaClicks.size(), g_kaDelayMs);
-        if (!g_kaWhy.empty()) ImGui::TextDisabled("killaura: %s", g_kaWhy.c_str());
+        NyxOptToggle("Trigger wall check", &g_cfg.triggerWall, p);
+        ImGui::Spacing();
     }
 
-    NyxSection("TARGETING", &p);
-    NyxToggle("Use FOV", &g_cfg.aimbotUseFov, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.aimbotUseFov);
-    NyxSliderFloat("FOV##aim", &g_cfg.aimbotFov, 10.f, 500.f, "%.0f px");
-    ImGui::EndDisabled();
-    NyxToggle("Draw FOV circle", &g_cfg.aimbotDrawFov, p);
-    ImGui::TextDisabled("Off = no circle on screen (FOV limit still applies).");
-    const char* fcols[] = { "Accent", "White", "Black" };
-    ImGui::BeginDisabled(!g_cfg.aimbotDrawFov);
-    NyxCombo("FOV color##fc", &g_cfg.aimbotFovColor, fcols, 3);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxSliderFloat("Range##aim", &g_cfg.aimbotRange, 5.f, 200.f, "%.0f st");
-    const char* sortModes[] = { "Crosshair FOV", "Nearest", "Lowest HP", "None" };
-    NyxCombo("Priority##sort", &g_cfg.aimbotSort, sortModes, 4);
-    const char* aimParts[] = { "Head", "Upper Torso", "Root Part", "Closest limb" };
-    NyxCombo("Aim part##aimp", &g_cfg.aimbotPart, aimParts, 4);
-    NyxToggle("Sticky aim", &g_cfg.aimbotSticky, p);
-    NyxToggle("Min distance", &g_cfg.aimbotMinDistOn, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.aimbotMinDistOn);
-    NyxSliderFloat("Min studs##aimd", &g_cfg.aimbotMinDist, 0.f, 50.f, "%.0f st");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    const char* aimMethods[] = { "Mouse move", "Camera write" };
-    NyxCombo("Method##aimmeth", &g_cfg.aimbotMethod, aimMethods, 2);
+    if (NyxModuleRow("HitregAdjuster", &g_cfg.hitfixEnabled, p,
+            { nullptr, nullptr, g_cfg.hitfixEnabled ? "waiting" : nullptr,
+              "Your sword lands a few more hits. The game allows about 34 "
+              "every 10 seconds; this raises it to your number." }))
+    {
+        NyxSliderFloat("Freeze ms", &g_cfg.hitfixMs, 40.f, 250.f, "%.0f ms");
+        NyxSliderFloat("Target burst", &g_cfg.hitfixMult, 1.f, 5.f, "%.1fx");
+        ImGui::TextDisabled("On each click: plants your character and");
+        ImGui::TextDisabled("briefly expands the closest enemy's hitbox.");
+        ImGui::Spacing();
+    }
 
-    NyxSection("PATH", &p);
-    const char* aimCurves[] = { "Linear", "Ease-out", "Ease-in" };
-    NyxCombo("Curve##aimc", &g_cfg.aimbotCurve, aimCurves, 3);
-    const char* aimPaths[] = { "Straight", "Arc", "Sine wave" };
-    NyxCombo("Path##aimpa", &g_cfg.aimbotPath, aimPaths, 3);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(g_cfg.aimbotPath == 0);
-    NyxSliderFloat("Path strength", &g_cfg.aimbotPathInt, 0.f, 1.f, "%.2f");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
+    if (NyxModuleRow("Hitboxes", &g_cfg.hitboxEnabled, p,
+            { &g_cfg.hitboxKey, VkName, HbxStatus(),
+              "Expands the game's own Hitbox parts; originals restore on off." }))
+    {
+        NyxCombo("Mode##hbxmode", &g_cfg.hitboxMode, kActModes, 3);
+        NyxSliderFloat("Multiplier", &g_cfg.hitboxMult, 1.f, 10.f, "%.1fx");
+        NyxSliderFloat("Max studs", &g_cfg.hitboxMaxStuds, 0.f, 50.f, "%.1f st");
+        ImGui::TextDisabled("Expands HitboxHead / HitboxBody parts;");
+        ImGui::TextDisabled("originals restore on toggle-off.");
+        NyxOptToggle("CatVape welded box", &g_cfg.hitboxCv, p);
+        ImGui::BeginDisabled(!g_cfg.hitboxCv);
+        NyxSliderFloat("Expand##cv", &g_cfg.hitboxCvExpand, 0.f, 14.4f, "%.1f st");
+        NyxSliderFloat("Size X##cv", &g_cfg.hitboxCvX, 0.f, 20.f, "%.1f st");
+        NyxSliderFloat("Size Y##cv", &g_cfg.hitboxCvY, 0.f, 20.f, "%.1f st");
+        NyxSliderFloat("Size Z##cv", &g_cfg.hitboxCvZ, 0.f, 20.f, "%.1f st");
+        ImGui::EndDisabled();
+        ImGui::TextDisabled("Expand uses (3+E/5, 6+E/5, 3+E/5); dragging X/Y/Z");
+        ImGui::TextDisabled("off native 2x2x1 switches to direct per-axis sizes.");
+        ImGui::Spacing();
+    }
 
-    NyxSection("SMOOTHING", &p);
-    NyxToggle("Smoothing", &g_cfg.aimbotSmoothing, p);
-    ImGui::Indent(12.f);
-    const char* smoothModes[] = { "Exponential", "Linear step", "Ease-out" };
-    NyxCombo("Smooth mode##smode", &g_cfg.aimbotSmoothMode, smoothModes, 3);
-    ImGui::BeginDisabled(!g_cfg.aimbotSmoothing || g_cfg.aimbotSmoothMode == 1);
-    NyxSliderFloat("Smooth X", &g_cfg.aimbotSmoothX, 0.01f, 1.f, "%.2f");
-    NyxSliderFloat("Smooth Y", &g_cfg.aimbotSmoothY, 0.01f, 1.f, "%.2f");
-    ImGui::EndDisabled();
-    ImGui::BeginDisabled(g_cfg.aimbotSmoothMode != 1);
-    NyxSliderFloat("Max step##maxstep", &g_cfg.aimbotMaxStep, 2.f, 120.f, "%.0f px");
-    ImGui::EndDisabled();
-    if (g_cfg.aimbotSmoothMode == 1)
-        ImGui::TextDisabled("Linear: moves at most Max step px/frame toward target.");
-    else if (g_cfg.aimbotSmoothMode == 2)
-        ImGui::TextDisabled("Ease-out: full pull far away, gentler up close.");
-    else
-        ImGui::TextDisabled("Exponential: frame-rate independent pull.");
-    NyxSliderFloat("Aim speed", &g_cfg.aimbotSpeed, 0.1f, 5.f, "%.1fx");
-    NyxSliderFloat("Deadzone##dz", &g_cfg.aimbotDeadzone, 0.f, 15.f, "%.0f px");
-    ImGui::TextDisabled("Deadzone: stop moving when within this many px of target.");
-    NyxToggle("Stabilization", &g_cfg.aimbotStab, p);
-    ImGui::BeginDisabled(!g_cfg.aimbotStab);
-    NyxSliderFloat("Strength##stab", &g_cfg.aimbotStabStr, 0.05f, 1.f, "%.2f");
-    ImGui::EndDisabled();
-    NyxToggle("Speed stabilization", &g_cfg.aimbotSpeedStab, p);
-    ImGui::BeginDisabled(!g_cfg.aimbotSpeedStab);
-    NyxSliderFloat("Amount##sstab", &g_cfg.aimbotStabSpeed, 0.1f, 5.f, "%.1f");
-    ImGui::EndDisabled();
-    NyxToggle("DPI restrictor", &g_cfg.aimbotDpiRestrict, p);
-    ImGui::BeginDisabled(!g_cfg.aimbotDpiRestrict);
-    NyxSliderFloat("DPI##aimdpi", &g_cfg.aimbotDpiValue, 100.f, 3200.f, "%.0f");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
+    if (NyxModuleRow("Velocity", &g_cfg.cvVelOn, p,
+            { nullptr, nullptr, nullptr,
+              "Scales knockback-like velocity spikes." }))
+    {
+        NyxSliderFloat("Horizontal %##cvv", &g_cfg.cvVelH, 0.f, 100.f, "%.0f%%");
+        NyxSliderFloat("Vertical %##cvv", &g_cfg.cvVelV, 0.f, 100.f, "%.0f%%");
+        NyxSliderFloat("Chance %##cvv", &g_cfg.cvVelChance, 0.f, 100.f, "%.0f%%");
+        NyxOptToggle("Targeting", &g_cfg.cvVelTargeting, p);
+        ImGui::Spacing();
+    }
 
-    NyxSection("HUMANIZATION", &p);
-    NyxToggle("Humanized aim", &g_cfg.aimbotHuman, p);
-    NyxToggle("Shake", &g_cfg.aimbotShake, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.aimbotShake);
-    const char* shakeModes[] = { "Figure-8", "Random", "Drift" };
-    NyxCombo("Shake mode##shmode", &g_cfg.aimbotShakeMode, shakeModes, 3);
-    NyxSliderFloat("Shake X", &g_cfg.aimbotShakeX, 0.f, 10.f, "%.1f");
-    NyxSliderFloat("Shake Y", &g_cfg.aimbotShakeY, 0.f, 10.f, "%.1f");
-    NyxSliderFloat("Shake speed##shspeed", &g_cfg.aimbotShakeSpeed, 0.1f, 4.f, "%.1fx");
-    NyxSliderFloat("Shake smoothing##shsmooth", &g_cfg.aimbotShakeSmooth, 0.f, 0.95f, "%.2f");
-    NyxSliderFloat("Shake amount##shamt", &g_cfg.aimbotShakeAmt, 0.1f, 3.f, "%.2fx");
-    ImGui::EndDisabled();
-    ImGui::TextDisabled("Shake smoothing filters the shake (Random mode wanders smoothly).");
-    ImGui::Unindent(12.f);
-    NyxToggle("Prediction", &g_cfg.aimbotPrediction, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.aimbotPrediction);
-    NyxSliderFloat("Lead ms", &g_cfg.aimbotPredMs, 0.f, 400.f, "%.0f ms");
-    NyxToggle("Drop compensation", &g_cfg.aimbotDropComp, p);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Raycast debug ray", &g_cfg.aimbotRaycast, p);
+    if (NyxModuleRow("AutoClicker", &g_cfg.cvAcOn, p,
+            { nullptr, nullptr, nullptr,
+              "LMB while held; RMB places blocks when enabled." }))
+    {
+        NyxSliderFloat("CPS min##ac", &g_cfg.cvAcCpsMin, 1.f, 9.f, "%.0f");
+        NyxSliderFloat("CPS max##ac", &g_cfg.cvAcCpsMax, 1.f, 9.f, "%.0f");
+        NyxOptToggle("Block placing##ac", &g_cfg.cvAcBlocks, p);
+        ImGui::BeginDisabled(!g_cfg.cvAcBlocks);
+        NyxSliderFloat("Block min##ac", &g_cfg.cvAcBlockMin, 1.f, 20.f, "%.0f");
+        NyxSliderFloat("Block max##ac", &g_cfg.cvAcBlockMax, 1.f, 20.f, "%.0f");
+        ImGui::EndDisabled();
+        ImGui::Spacing();
+    }
+}
 
-    NyxSection("FILTERS", &p);
-    NyxToggle("Team check (aim)", &g_cfg.aimbotTeamCheck, p);
-    NyxToggle("Knock check", &g_cfg.aimbotKnockCheck, p);
-    NyxToggle("Health check", &g_cfg.aimbotHealthCheck, p);
-    NyxToggle("Range check", &g_cfg.aimbotRangeCheck, p);
-    NyxToggle("Wall check", &g_cfg.aimbotWallCheck, p);
-    NyxToggle("Ignore invisible", &g_cfg.aimbotInvisCheck, p);
-    NyxToggle("Ignore forcefield", &g_cfg.aimbotFfCheck, p);
-    NyxToggle("Trigger assist", &g_cfg.triggerAssist, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.triggerAssist);
-    NyxToggle("Trigger wall", &g_cfg.triggerWall, p);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
+// ---------------------------------------------------------------- blatant --
+static void CatBlatant(const NyxPalette& p)
+{
+    if (NyxModuleRow("KillAura", &g_cfg.killauraEnabled, p,
+            { &g_cfg.killauraKey, VkName, KaStatus(),
+              "Snaps to the best target in range and clicks only once the "
+              "crosshair is actually on them." }))
+    {
+        NyxCombo("Bind mode##kamode", &g_cfg.killauraMode, kActModes, 3);
+        // min.exe KillAura card order: ranges -> angle -> speed -> targets
+        NyxSliderFloat("Attack range##ka", &g_cfg.kaAttackRange, 5.f, 30.f, "%.2f st");
+        NyxSliderFloat("Target range##ka", &g_cfg.kaSwingRange, 5.f, 30.f, "%.2f st");
+        NyxSliderFloat("Angle##ka", &g_cfg.kaMaxAngle, 30.f, 360.f, "%.0f deg");
+        NyxSliderFloat("CPS min##ka", &g_cfg.kaCpsMin, 1.f, 20.f, "%.0f");
+        NyxSliderFloat("CPS max##ka", &g_cfg.kaCpsMax, 1.f, 20.f, "%.0f");
+        {
+            float mt = (float)g_cfg.kaMaxTargets;
+            if (NyxSliderFloat("Max targets##ka", &mt, 1.f, 10.f, "%.0f"))
+                g_cfg.kaMaxTargets = (int)mt;
+        }
+        NyxSliderFloat("Air hit chance##ka", &g_cfg.kaAirHitChance, 0.f, 100.f, "%.0f%%");
+        const char* kaTargets[] = { "Distance", "Health" };
+        NyxCombo("Target mode##ka", &g_cfg.kaTargetMode, kaTargets, 2);
+        const char* kaSwings[] = { "Normal", "Swing only", "No swing" };
+        NyxCombo("Swing mode##ka", &g_cfg.kaSwingMode, kaSwings, 3);
+        NyxOptToggle("Require left mouse", &g_cfg.kaRequireMouse, p);
+        NyxOptToggle("Auto aim", &g_cfg.killauraAutoAim, p);
+        NyxOptToggle("Face target", &g_cfg.kaFaceTarget, p);
+        NyxOptToggle("Limit to items", &g_cfg.kaLimitToItems, p);
+        NyxOptToggle("Target NPCs", &g_cfg.kaTargetNpcs, p);
+        NyxOptToggle("Team check", &g_cfg.killauraTeamCheck, p);
+        NyxOptToggle("Health check", &g_cfg.killauraHealthCheck, p);
+        NyxOptToggle("Wall check", &g_cfg.killauraWallCheck, p);
+        if (g_cfg.killauraEnabled)
+        {
+            ImGui::TextDisabled("[i] killaura: %llu sent, %d clicks (last 10s), delay %.0f ms",
+                (unsigned long long)g_kaSent, (int)g_kaClicks.size(), g_kaDelayMs);
+            if (!g_kaWhy.empty()) ImGui::TextDisabled("killaura: %s", g_kaWhy.c_str());
+        }
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("Fly", &g_cfg.flyOn, p,
+            { &g_cfg.flyKey, VkName, nullptr, "Experimental cframe fly." }))
+    {
+        NyxSliderFloat("Fly speed", &g_cfg.flySpeed, 5.f, 200.f, "%.0f");
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("CVFly", &g_cfg.cvFlyOn, p,
+            { nullptr, nullptr, nullptr, "CatVape-style fly." }))
+    {
+        NyxSliderFloat("Fly speed##cvf", &g_cfg.cvFlySpeed, 5.f, 23.f, "%.0f");
+        NyxSliderFloat("Vertical##cvf", &g_cfg.cvFlyVert, 1.f, 150.f, "%.0f");
+        NyxOptToggle("Wall check##cvf", &g_cfg.cvFlyWall, p);
+        NyxOptToggle("TP down##cvf", &g_cfg.cvFlyTpDown, p);
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("Spinbot", &g_cfg.spinOn, p,
+            { &g_cfg.spinKey, VkName, nullptr, "Spins your character." }))
+    {
+        NyxSliderFloat("Spin deg/s", &g_cfg.spinSpeed, 0.f, 2000.f, "%.0f");
+        const char* axes[] = { "X", "Y", "Z" };
+        NyxCombo("Axis##spax", &g_cfg.spinAxis, axes, 3);
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("WalkSpeed", &g_cfg.moveSpeedOn, p))
+    {
+        NyxSliderFloat("Walkspeed", &g_cfg.moveSpeed, 16.f, 100.f, "%.0f");
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("JumpPower", &g_cfg.jumpPowerOn, p))
+    {
+        NyxSliderFloat("Jump power", &g_cfg.jumpPower, 0.f, 300.f, "%.0f");
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("CFrameSpeed", &g_cfg.cframeSpeedOn, p))
+    {
+        NyxSliderFloat("Studs/s##cf", &g_cfg.cframeSpeed, 0.5f, 20.f, "%.1f");
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("AutoStrafe", &g_cfg.autoStrafeOn, p))
+    {
+        NyxSliderFloat("Speed##as", &g_cfg.autoStrafeSpeed, 10.f, 100.f, "%.0f");
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("HighJump", &g_cfg.cvHighJumpOn, p))
+    {
+        const char* hjModes[] = { "Velocity", "CFrame", "Instant" };
+        NyxCombo("Mode##hj", &g_cfg.cvHighJumpMode, hjModes, 3);
+        NyxSliderFloat("Velocity##hj", &g_cfg.cvHighJumpVel, 1.f, 150.f, "%.0f");
+        NyxOptToggle("Auto disable##hj", &g_cfg.cvHighJumpAutoDisable, p);
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("LongJump", &g_cfg.cvLongJumpOn, p))
+    {
+        const char* ljModes[] = { "Velocity", "CFrame" };
+        NyxCombo("Mode##lj", &g_cfg.cvLongJumpMode, ljModes, 2);
+        NyxSliderFloat("Speed##lj", &g_cfg.cvLongJumpSpeed, 1.f, 150.f, "%.0f");
+        NyxOptToggle("Auto disable##lj", &g_cfg.cvLongJumpAutoDisable, p);
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("HipHeight", &g_cfg.hipHeightOn, p))
+    {
+        NyxSliderFloat("Studs##hh", &g_cfg.hipHeight, 0.f, 20.f, "%.1f");
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("Noclip", &g_cfg.noclipOn, p,
+            { &g_cfg.noclipKey, VkName }))
+    {
+        NyxCombo("Mode##ncm", &g_cfg.noclipMode, kActModes, 3);
+        NyxSliderFloat("Speed mult##nc", &g_cfg.noclipSpeed, 0.5f, 5.f, "%.1fx");
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("InfiniteJump", &g_cfg.infJumpOn, p,
+            { &g_cfg.infJumpKey, VkName }))
+    {
+        NyxCombo("Mode##ijm", &g_cfg.infJumpMode, kActModes, 3);
+        NyxSliderFloat("Height##ij", &g_cfg.infJumpHeight, 20.f, 200.f, "%.0f");
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("Float", &g_cfg.floatOn, p,
+            { &g_cfg.floatKey, VkName }))
+    {
+        const char* flModes[] = { "Hold", "Toggle" };
+        NyxCombo("Key mode##fl", &g_cfg.floatKeyMode, flModes, 2);
+        const char* flPat[] = { "Hover", "Wave", "Bounce" };
+        NyxCombo("Pattern##fl", &g_cfg.floatPattern, flPat, 3);
+        NyxSliderFloat("Rate##fl", &g_cfg.floatSpeed, 0.5f, 10.f, "%.1f");
+        NyxSliderFloat("Intensity##fl", &g_cfg.floatIntensity, 0.1f, 3.f, "%.1f");
+        NyxSliderFloat("Max speed##fl", &g_cfg.floatMaxSpeed, 16.f, 200.f, "%.0f");
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("HighTP", &g_cfg.highTpOn, p,
+            { &g_cfg.highTpKey, VkName }))
+    {
+        NyxCombo("Mode##htpm", &g_cfg.highTpMode, kActModes, 3);
+        NyxSliderFloat("Height##htp", &g_cfg.highTpHeight, 10.f, 500.f, "%.0f st");
+        NyxSliderFloat("Rate##htp", &g_cfg.highTpIntensity, 0.5f, 8.f, "%.1f");
+        NyxOptToggle("Return on release", &g_cfg.highTpReset, p);
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("MassTP", &g_cfg.massTpOn, p,
+            { &g_cfg.massTpKey, VkName, nullptr,
+              "Pulls enemies toward you." }))
+    {
+        NyxCombo("Mode##mtpm", &g_cfg.massTpMode, kActModes, 3);
+        NyxSliderFloat("Dist##mtp", &g_cfg.massTpDist, 1.f, 30.f, "%.0f st");
+        NyxSliderFloat("Height##mtp", &g_cfg.massTpHeight, -10.f, 30.f, "%.0f st");
+        NyxSliderFloat("Cooldown##mtp", &g_cfg.massTpCooldown, 0.2f, 5.f, "%.1f s");
+        NyxOptToggle("Skip team##mtp", &g_cfg.massTpSkipTeam, p);
+        NyxOptToggle("Skip whitelist##mtp", &g_cfg.massTpSkipWl, p);
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("ClickTP", &g_cfg.clickTpOn, p,
+            { nullptr, nullptr, nullptr, "CTRL + Click teleports you." }))
+    {
+        NyxSliderFloat("Max dist##ctp", &g_cfg.clickTpDist, 50.f, 2000.f, "%.0f st");
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("KillAll", &g_cfg.killAllOn, p,
+            { nullptr, nullptr, nullptr,
+              "Loop-teleports behind each enemy in range." }))
+    {
+        const char* kaPos[] = { "Behind", "Above", "Below" };
+        NyxCombo("Position##kapos", &g_cfg.killAllPos, kaPos, 3);
+        NyxSliderFloat("Dist##kad", &g_cfg.killAllDist, 1.f, 20.f, "%.1f st");
+        NyxSliderFloat("Cycle##kacy", &g_cfg.killAllCycle, 0.1f, 10.f, "%.1f s");
+        NyxSliderFloat("Per-player", &g_cfg.killAllDur, 0.1f, 5.f, "%.1f s");
+        NyxOptToggle("Face target", &g_cfg.killAllLook, p);
+        NyxOptToggle("Randomize", &g_cfg.killAllRand, p);
+        NyxOptToggle("Skip team", &g_cfg.killAllSkipTeam, p);
+        NyxOptToggle("Skip whitelist", &g_cfg.killAllSkipWl, p);
+        ImGui::Spacing();
+    }
+
+    NyxModuleRow("Unfair", &g_cfg.unfairOn, p,
+        { nullptr, nullptr, nullptr,
+          "Loop-teleports behind the current aimbot target.", false });
+
+    if (NyxModuleRow("AntiFling", &g_cfg.antiFlingOn, p))
+    {
+        const char* afModes[] = { "Clamp velocity", "Restore position" };
+        NyxCombo("Mode##af", &g_cfg.antiFlingMode, afModes, 2);
+        NyxSliderFloat("Threshold##af", &g_cfg.antiFlingVel, 50.f, 500.f, "%.0f");
+        NyxOptToggle("Zero velocity", &g_cfg.antiFlingResetVel, p);
+        NyxOptToggle("Stabilize", &g_cfg.antiFlingStab, p);
+        NyxOptToggle("Reset vel on TP", &g_cfg.antiFlingResetTp, p);
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("Fling", &g_cfg.mxFling, p,
+            { nullptr, nullptr, nullptr,
+              "Spins your root into the nearest enemy." }))
+    {
+        NyxSliderFloat("Spin power##fl", &g_cfg.mxFlingPower, 10.f, 500.f, "%.0f rad/s");
+        ImGui::Spacing();
+    }
+
+    NyxModuleRow("AntiAim", &g_cfg.antiAimOn, p,
+        { nullptr, nullptr, nullptr,
+          "Jitters your own rotation so enemies whiff.", false });
+
+    if (NyxModuleRow("AntiVoid", &g_cfg.antiVoid, p))
+    {
+        NyxSliderFloat("Dist##av", &g_cfg.antiVoidDist, 5.f, 200.f, "%.0f st");
+        const char* avModes[] = { "Teleport to peak", "Velocity rescue" };
+        NyxCombo("Mode##avm", &g_cfg.antiVoidMode, avModes, 2);
+        ImGui::Spacing();
+    }
+
+    NyxModuleRow("AntiAFK", &g_cfg.antiAfk, p, { nullptr, nullptr, nullptr, nullptr, false });
+
+    if (NyxModuleRow("Freecam", &g_cfg.mxFreecam, p,
+            { &g_cfg.mxFreecamKey, VkName }))
+    {
+        NyxCombo("Mode##fcm", &g_cfg.mxFreecamMode, kActModes, 3);
+        NyxSliderFloat("Speed##fc", &g_cfg.mxFreecamSpeed, 5.f, 300.f, "%.0f st/s");
+        ImGui::TextDisabled("WASD + Space/Ctrl; hold Shift to go slower.");
+        ImGui::Spacing();
+    }
+
+    NyxModuleRow("Headless", &g_cfg.mxHeadless, p,
+        { nullptr, nullptr, nullptr, "Shrinks your head to 0.", false });
 }
 
 static void NyxColorRow(const char* label, float col[3])
@@ -4996,503 +5265,204 @@ static void NyxColorRow(const char* label, float col[3])
         ImGuiColorEditFlags_NoInputs);
 }
 
-static void DrawVisualsTab(const NyxPalette& p)
+// ----------------------------------------------------------------- render --
+static void CatRender(const NyxPalette& p)
 {
-    NyxSection("PREVIEW", &p);
-    DrawEspPreview(p);
+    if (NyxModuleRow("Preview", nullptr, p,
+            { nullptr, nullptr, nullptr, "ESP legend drawn on a dummy box." }))
+        DrawEspPreview(p);
 
-    NyxSection("PLAYERS", &p);
-    NyxToggle("Box ESP", &g_cfg.espBox, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.espBox);
-    const char* boxMeths[] = { "2D", "3D" };
-    NyxCombo("Method##boxm", &g_cfg.espBoxMethod, boxMeths, 2);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Name", &g_cfg.espName, p);
-    NyxToggle("Distance", &g_cfg.espDistance, p);
-    NyxToggle("Health bar", &g_cfg.espHealth, p);
-    NyxToggle("Snaplines", &g_cfg.espSnaplines, p);
-    NyxToggle("Team check", &g_cfg.espTeamCheck, p);
-    NyxToggle("Show teammates", &g_cfg.espShowTeammates, p);
-    NyxToggle("Tool ESP", &g_cfg.espTool, p);
-    NyxToggle("Team tag", &g_cfg.espTeamEsp, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.espTeamEsp);
-    const char* teamPos[] = { "Above name", "Below box" };
-    NyxCombo("Position##tpos", &g_cfg.espTeamPos, teamPos, 2);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-
-    NyxSection("3D SHAPES", &p);
-    NyxToggle("Head shape", &g_cfg.espHead3d, p);
-    NyxToggle("Chest shape", &g_cfg.espChest3d, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.espHead3d && !g_cfg.espChest3d);
-    const char* shapeKinds[] = { "Box", "Sphere" };
-    NyxCombo("Head##hshape", &g_cfg.espHeadShape, shapeKinds, 2);
-    NyxCombo("Chest##cshape", &g_cfg.espChestShape, shapeKinds, 2);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Radar", &g_cfg.espRadar, p);
-
-    NyxSection("KIT & HITBOX", &p);
-    NyxToggle("Kit label", &g_cfg.espKit, p);
-    NyxToggle("Hitbox ESP", &g_cfg.espHitbox, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.espHitbox);
-    NyxSliderFloat("Dist##hb", &g_cfg.espHitboxDist, 10.f, 500.f, "%.0f st");
-    const char* hbCols[] = { "Red", "Accent", "White" };
-    NyxCombo("Color##hbcol", &g_cfg.espHitboxColor, hbCols, 3);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    ImGui::TextDisabled("Kit names come from each player's");
-    ImGui::TextDisabled("PlayingAsKit(s) attribute when readable.");
-
-    NyxSection("OBJECTS", &p);
-    NyxToggle("Object ESP", &g_cfg.objEsp, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.objEsp);
-    NyxSliderFloat("Dist##obj", &g_cfg.objEspDist, 10.f, 1000.f, "%.0f st");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-
-    NyxSection("EXTRA", &p);
-    NyxToggle("Visible only", &g_cfg.espVisCheck, p);
-    NyxToggle("Vis rays", &g_cfg.espVisRay, p);
-    NyxToggle("Chams", &g_cfg.espChams, p);
-    NyxToggle("Skeleton", &g_cfg.espSkeleton, p);
-    NyxToggle("Velocity trails", &g_cfg.espVelocity, p);
-    NyxToggle("Trails", &g_cfg.espTrails, p);
-    NyxToggle("Look lines", &g_cfg.espLookLine, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.espLookLine);
-    NyxColorRow("Look color##lkcol", g_cfg.espLookColor);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Direction arrows", &g_cfg.espDirArrow, p);
-    NyxToggle("Beacons", &g_cfg.espBeacons, p);
-    NyxToggle("Ping waves", &g_cfg.espPingWave, p);
-    NyxToggle("Offscreen arrows", &g_cfg.espOffscreen, p);
-    NyxToggle("Dick ESP", &g_cfg.espDick, p);
-    NyxColorRow("Box color##bcol", g_cfg.espBoxColor);
-    NyxColorRow("Team##tcol", g_cfg.espTeamCol);
-    NyxColorRow("Enemy##ecol", g_cfg.espEnemyCol);
-
-    NyxSection("LOCAL PLAYER", &p);
-    NyxToggle("Circle", &g_cfg.espLocalCircle, p);
-    NyxToggle("Highlight", &g_cfg.espHighlightLocal, p);
-
-    NyxSection("CV OBJECTS", &p);
-    NyxToggle("Bed ESP", &g_cfg.cvBedEsp, p);
-    NyxToggle("Chest / storage ESP", &g_cfg.cvStorageEsp, p);
-    NyxToggle("Item stack amount", &g_cfg.cvItemAmount, p);
-    NyxToggle("Health HUD (hp)", &g_cfg.cvHealthHud, p);
-
-    NyxSection("INTEL", &p);
-    NyxToggle("Pearl alert", &g_cfg.mxPearlAlert, p);
-    NyxToggle("Show affects", &g_cfg.mxShowAffects, p);
-    NyxToggle("Recall spy", &g_cfg.mxRecallSpy, p);
-    NyxToggle("Inventory ESP", &g_cfg.mxInventoryEsp, p);
-    NyxToggle("Counter panel", &g_cfg.mxCounter, p);
-    NyxToggle("Bed defense", &g_cfg.mxBedDefense, p);
-    NyxToggle("Bed alarm", &g_cfg.mxBedAlarm, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.mxBedAlarm);
-    NyxSliderFloat("Alarm radius##ba", &g_cfg.mxBedAlarmRadius, 5.f, 100.f, "%.0f st");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Cycler notifier", &g_cfg.mxCyclerNotify, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.mxCyclerNotify);
-    NyxSliderFloat("Notify early##cy", &g_cfg.mxCyclerEarly, 0.5f, 10.f, "%.1f s");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    ImGui::TextDisabled("Bed alarm marks your bed as the one closest to");
-    ImGui::TextDisabled("where you respawn; green BED marker = yours.");
-}
-
-static void DrawHitboxTab(const NyxPalette& p)
-{
-    NyxSection("EXPANDER", &p);
-    NyxToggle("Hitbox expander", &g_cfg.hitboxEnabled, p, &g_cfg.hitboxKey, VkName);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.hitboxEnabled);
-    if (NyxKeyRow("Key", "hbx_key", &g_cfg.hitboxKey, VkName, p)) config::Save();
-    NyxCombo("Mode##hbxmode", &g_cfg.hitboxMode, kActModes, 3);
-    NyxSliderFloat("Multiplier", &g_cfg.hitboxMult, 1.f, 10.f, "%.1fx");
-    NyxSliderFloat("Max studs", &g_cfg.hitboxMaxStuds, 0.f, 50.f, "%.1f st");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    ImGui::TextDisabled("Expands the game's own HitboxHead /");
-    ImGui::TextDisabled("HitboxBody parts; originals are restored");
-    ImGui::TextDisabled("when you toggle this off.");
-
-    NyxSection("HIT FIX", &p);
-    NyxToggle("Hit fix", &g_cfg.hitfixEnabled, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.hitfixEnabled);
-    NyxSliderFloat("Freeze ms", &g_cfg.hitfixMs, 40.f, 250.f, "%.0f ms");
-    NyxSliderFloat("Target burst", &g_cfg.hitfixMult, 1.f, 5.f, "%.1fx");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    ImGui::TextDisabled("On each click: plants your character and");
-    ImGui::TextDisabled("briefly expands the closest enemy's hitbox");
-    ImGui::TextDisabled("parts for the swing window.");
-
-    NyxSection("CATVAPE WELDED BOX", &p);
-    NyxToggle("CatVape hitbox", &g_cfg.hitboxCv, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.hitboxCv);
-    NyxSliderFloat("Expand##cv", &g_cfg.hitboxCvExpand, 0.f, 14.4f, "%.1f st");
-    NyxSliderFloat("Size X##cv", &g_cfg.hitboxCvX, 0.f, 20.f, "%.1f st");
-    NyxSliderFloat("Size Y##cv", &g_cfg.hitboxCvY, 0.f, 20.f, "%.1f st");
-    NyxSliderFloat("Size Z##cv", &g_cfg.hitboxCvZ, 0.f, 20.f, "%.1f st");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    ImGui::TextDisabled("Expand uses the (3+E/5, 6+E/5, 3+E/5) formula;");
-    ImGui::TextDisabled("dragging X/Y/Z off native 2x2x1 switches to");
-    ImGui::TextDisabled("direct per-axis sizes (minexe style).");
-}
-
-static void DrawMovementTab(const NyxPalette& p)
-{
-    NyxSection("SAFETY", &p);
-    NyxToggle("Anti-void", &g_cfg.antiVoid, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.antiVoid);
-    NyxSliderFloat("Dist##av", &g_cfg.antiVoidDist, 5.f, 200.f, "%.0f st");
-    const char* avModes[] = { "Teleport to peak", "Velocity rescue" };
-    NyxCombo("Mode##avm", &g_cfg.antiVoidMode, avModes, 2);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-
-    NyxSection("MOVEMENT", &p);
-    NyxToggle("Speed", &g_cfg.moveSpeedOn, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.moveSpeedOn);
-    NyxSliderFloat("Walkspeed", &g_cfg.moveSpeed, 16.f, 100.f, "%.0f");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Jump", &g_cfg.jumpPowerOn, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.jumpPowerOn);
-    NyxSliderFloat("Jump power", &g_cfg.jumpPower, 0.f, 300.f, "%.0f");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Fly", &g_cfg.flyOn, p, &g_cfg.flyKey, VkName);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.flyOn);
-    if (NyxKeyRow("Key", "fly_key", &g_cfg.flyKey, VkName, p)) config::Save();
-    NyxSliderFloat("Fly speed", &g_cfg.flySpeed, 5.f, 200.f, "%.0f");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Spin", &g_cfg.spinOn, p, &g_cfg.spinKey, VkName);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.spinOn);
-    if (NyxKeyRow("Key", "spin_key", &g_cfg.spinKey, VkName, p)) config::Save();
-    NyxSliderFloat("Spin deg/s", &g_cfg.spinSpeed, 0.f, 2000.f, "%.0f");
-    const char* axes[] = { "X", "Y", "Z" };
-    NyxCombo("Axis##spax", &g_cfg.spinAxis, axes, 3);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Anti-AFK", &g_cfg.antiAfk, p);
-
-    NyxSection("CV VELOCITY", &p);
-    NyxToggle("Velocity", &g_cfg.cvVelOn, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.cvVelOn);
-    NyxSliderFloat("Horizontal %##cvv", &g_cfg.cvVelH, 0.f, 100.f, "%.0f%%");
-    NyxSliderFloat("Vertical %##cvv", &g_cfg.cvVelV, 0.f, 100.f, "%.0f%%");
-    NyxSliderFloat("Chance %##cvv", &g_cfg.cvVelChance, 0.f, 100.f, "%.0f%%");
-    NyxToggle("Targeting", &g_cfg.cvVelTargeting, p);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    ImGui::TextDisabled("Scales knockback-like velocity spikes.");
-
-    NyxSection("CV SPEED", &p);
-    NyxToggle("CV Speed", &g_cfg.cvSpeedOn, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.cvSpeedOn);
-    NyxSliderFloat("Speed##cvs", &g_cfg.cvSpeedVal, 16.f, 23.f, "%.0f");
-    NyxToggle("Damage boost##cvs", &g_cfg.cvSpeedBoost, p);
-    NyxToggle("Wall check##cvs", &g_cfg.cvSpeedWall, p);
-    NyxToggle("Auto jump##cvs", &g_cfg.cvSpeedAutoJump, p);
-    NyxToggle("Always jump##cvs", &g_cfg.cvSpeedAlwaysJump, p);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-
-    NyxSection("CV FLY", &p);
-    NyxToggle("CV Fly", &g_cfg.cvFlyOn, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.cvFlyOn);
-    NyxSliderFloat("Fly speed##cvf", &g_cfg.cvFlySpeed, 5.f, 23.f, "%.0f");
-    NyxSliderFloat("Vertical##cvf", &g_cfg.cvFlyVert, 1.f, 150.f, "%.0f");
-    NyxToggle("Wall check##cvf", &g_cfg.cvFlyWall, p);
-    NyxToggle("TP down##cvf", &g_cfg.cvFlyTpDown, p);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-
-    NyxSection("CV JUMPS", &p);
-    NyxToggle("High jump", &g_cfg.cvHighJumpOn, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.cvHighJumpOn);
-    const char* hjModes[] = { "Velocity", "CFrame", "Instant" };
-    NyxCombo("Mode##hj", &g_cfg.cvHighJumpMode, hjModes, 3);
-    NyxSliderFloat("Velocity##hj", &g_cfg.cvHighJumpVel, 1.f, 150.f, "%.0f");
-    NyxToggle("Auto disable##hj", &g_cfg.cvHighJumpAutoDisable, p);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Long jump", &g_cfg.cvLongJumpOn, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.cvLongJumpOn);
-    const char* ljModes[] = { "Velocity", "CFrame" };
-    NyxCombo("Mode##lj", &g_cfg.cvLongJumpMode, ljModes, 2);
-    NyxSliderFloat("Speed##lj", &g_cfg.cvLongJumpSpeed, 1.f, 150.f, "%.0f");
-    NyxToggle("Auto disable##lj", &g_cfg.cvLongJumpAutoDisable, p);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-
-    NyxSection("CV AUTOCLICKER", &p);
-    NyxToggle("Auto clicker", &g_cfg.cvAcOn, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.cvAcOn);
-    NyxSliderFloat("CPS min##ac", &g_cfg.cvAcCpsMin, 1.f, 9.f, "%.0f");
-    NyxSliderFloat("CPS max##ac", &g_cfg.cvAcCpsMax, 1.f, 9.f, "%.0f");
-    NyxToggle("Block placing##ac", &g_cfg.cvAcBlocks, p);
-    ImGui::BeginDisabled(!g_cfg.cvAcBlocks);
-    NyxSliderFloat("Block min##ac", &g_cfg.cvAcBlockMin, 1.f, 20.f, "%.0f");
-    NyxSliderFloat("Block max##ac", &g_cfg.cvAcBlockMax, 1.f, 20.f, "%.0f");
-    ImGui::EndDisabled();
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    ImGui::TextDisabled("LMB while held; RMB places blocks when enabled.");
-}
-
-static void DrawExploitsTab(const NyxPalette& p)
-{
-    NyxSection("KILL ALL / MASS TP", &p);
-    NyxToggle("Kill all (tp loop)", &g_cfg.killAllOn, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.killAllOn);
-    const char* kaPos[] = { "Behind", "Above", "Below" };
-    NyxCombo("Position##kapos", &g_cfg.killAllPos, kaPos, 3);
-    NyxSliderFloat("Dist##kad", &g_cfg.killAllDist, 1.f, 20.f, "%.1f st");
-    NyxSliderFloat("Cycle##kacy", &g_cfg.killAllCycle, 0.1f, 10.f, "%.1f s");
-    NyxSliderFloat("Per-player", &g_cfg.killAllDur, 0.1f, 5.f, "%.1f s");
-    NyxToggle("Face target", &g_cfg.killAllLook, p);
-    NyxToggle("Randomize", &g_cfg.killAllRand, p);
-    NyxToggle("Skip team", &g_cfg.killAllSkipTeam, p);
-    NyxToggle("Skip whitelist", &g_cfg.killAllSkipWl, p);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Unfair (loop behind target)", &g_cfg.unfairOn, p);
-    NyxToggle("Mass TP (pull enemies)", &g_cfg.massTpOn, p, &g_cfg.massTpKey, VkName);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.massTpOn);
-    if (NyxKeyRow("Key##mtp", "mtp_key", &g_cfg.massTpKey, VkName, p)) config::Save();
-    NyxCombo("Mode##mtpm", &g_cfg.massTpMode, kActModes, 3);
-    NyxSliderFloat("Dist##mtp", &g_cfg.massTpDist, 1.f, 30.f, "%.0f st");
-    NyxSliderFloat("Height##mtp", &g_cfg.massTpHeight, -10.f, 30.f, "%.0f st");
-    NyxSliderFloat("Cooldown##mtp", &g_cfg.massTpCooldown, 0.2f, 5.f, "%.1f s");
-    NyxToggle("Skip team##mtp", &g_cfg.massTpSkipTeam, p);
-    NyxToggle("Skip whitelist##mtp", &g_cfg.massTpSkipWl, p);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-
-    NyxSection("TELEPORT", &p);
-    NyxToggle("CTRL + Click TP", &g_cfg.clickTpOn, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.clickTpOn);
-    NyxSliderFloat("Max dist##ctp", &g_cfg.clickTpDist, 50.f, 2000.f, "%.0f st");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("High TP loop", &g_cfg.highTpOn, p, &g_cfg.highTpKey, VkName);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.highTpOn);
-    if (NyxKeyRow("Key##htp", "htp_key", &g_cfg.highTpKey, VkName, p)) config::Save();
-    NyxCombo("Mode##htpm", &g_cfg.highTpMode, kActModes, 3);
-    NyxSliderFloat("Height##htp", &g_cfg.highTpHeight, 10.f, 500.f, "%.0f st");
-    NyxSliderFloat("Rate##htp", &g_cfg.highTpIntensity, 0.5f, 8.f, "%.1f");
-    NyxToggle("Return on release", &g_cfg.highTpReset, p);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-
-    NyxSection("PHYSICS", &p);
-    NyxToggle("Noclip", &g_cfg.noclipOn, p, &g_cfg.noclipKey, VkName);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.noclipOn);
-    if (NyxKeyRow("Key##nc", "nc_key", &g_cfg.noclipKey, VkName, p)) config::Save();
-    NyxCombo("Mode##ncm", &g_cfg.noclipMode, kActModes, 3);
-    NyxSliderFloat("Speed mult##nc", &g_cfg.noclipSpeed, 0.5f, 5.f, "%.1fx");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Infinite jump", &g_cfg.infJumpOn, p, &g_cfg.infJumpKey, VkName);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.infJumpOn);
-    if (NyxKeyRow("Key##ij", "ij_key", &g_cfg.infJumpKey, VkName, p)) config::Save();
-    NyxCombo("Mode##ijm", &g_cfg.infJumpMode, kActModes, 3);
-    NyxSliderFloat("Height##ij", &g_cfg.infJumpHeight, 20.f, 200.f, "%.0f");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Float", &g_cfg.floatOn, p, &g_cfg.floatKey, VkName);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.floatOn);
-    if (NyxKeyRow("Key##fl", "fl_key", &g_cfg.floatKey, VkName, p)) config::Save();
-    const char* flModes[] = { "Hold", "Toggle" };
-    NyxCombo("Key mode##fl", &g_cfg.floatKeyMode, flModes, 2);
-    const char* flPat[] = { "Hover", "Wave", "Bounce" };
-    NyxCombo("Pattern##fl", &g_cfg.floatPattern, flPat, 3);
-    NyxSliderFloat("Rate##fl", &g_cfg.floatSpeed, 0.5f, 10.f, "%.1f");
-    NyxSliderFloat("Intensity##fl", &g_cfg.floatIntensity, 0.1f, 3.f, "%.1f");
-    NyxSliderFloat("Max speed##fl", &g_cfg.floatMaxSpeed, 16.f, 200.f, "%.0f");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Anti-fling", &g_cfg.antiFlingOn, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.antiFlingOn);
-    const char* afModes[] = { "Clamp velocity", "Restore position" };
-    NyxCombo("Mode##af", &g_cfg.antiFlingMode, afModes, 2);
-    NyxSliderFloat("Threshold##af", &g_cfg.antiFlingVel, 50.f, 500.f, "%.0f");
-    NyxToggle("Zero velocity", &g_cfg.antiFlingResetVel, p);
-    NyxToggle("Stabilize", &g_cfg.antiFlingStab, p);
-    NyxToggle("Reset vel on TP", &g_cfg.antiFlingResetTp, p);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("CFrame speed", &g_cfg.cframeSpeedOn, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.cframeSpeedOn);
-    NyxSliderFloat("Studs/s##cf", &g_cfg.cframeSpeed, 0.5f, 20.f, "%.1f");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Auto strafe", &g_cfg.autoStrafeOn, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.autoStrafeOn);
-    NyxSliderFloat("Speed##as", &g_cfg.autoStrafeSpeed, 10.f, 100.f, "%.0f");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Hip height", &g_cfg.hipHeightOn, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.hipHeightOn);
-    NyxSliderFloat("Studs##hh", &g_cfg.hipHeight, 0.f, 20.f, "%.1f");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Anti-aim (rotation jitter)", &g_cfg.antiAimOn, p);
-}
-
-static void DrawCrosshairTab(const NyxPalette& p)
-{
-    NyxSection("CROSSHAIR", &p);
-    NyxToggle("Enabled", &g_cfg.xhOn, p);
-    const char* xhTypes[] = { "Cross", "Dot", "Circle", "Cross + Dot" };
-    NyxCombo("Type##xh", &g_cfg.xhType, xhTypes, 4);
-    NyxSliderFloat("Size##xh", &g_cfg.xhSize, 2.f, 60.f, "%.0f px");
-    NyxSliderFloat("Thickness##xh", &g_cfg.xhThick, 0.5f, 10.f, "%.1f px");
-    NyxSliderFloat("Gap##xh", &g_cfg.xhGap, 0.f, 40.f, "%.0f px");
-    NyxSliderFloat("Rotation##xh", &g_cfg.xhRot, 0.f, 360.f, "%.0f deg");
-    NyxSliderFloat("Opacity##xh", &g_cfg.xhAlpha, 0.1f, 1.f, "%.2f");
-    NyxToggle("Center dot", &g_cfg.xhDot, p);
-
-    NyxSection("COLORS", &p);
-    NyxColorRow("Color##xhc", g_cfg.xhColor);
-    NyxColorRow("Outline##xho", g_cfg.xhOutColor);
-    NyxColorRow("Shadow##xhs", g_cfg.xhShadowColor);
-    NyxSliderFloat("Outline thick##xh", &g_cfg.xhOutThick, 0.f, 5.f, "%.1f px");
-    NyxSliderFloat("Shadow offset##xh", &g_cfg.xhShadow, 0.f, 8.f, "%.1f px");
-    NyxSliderFloat("Shadow alpha##xh", &g_cfg.xhShadowA, 0.f, 1.f, "%.2f");
-    NyxToggle("Gradient", &g_cfg.xhUseGrad, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.xhUseGrad);
-    NyxColorRow("Grad A##xhga", g_cfg.xhGradA);
-    NyxColorRow("Grad B##xhgb", g_cfg.xhGradB);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-
-    NyxSection("DYNAMIC", &p);
-    NyxToggle("Dynamic gap", &g_cfg.xhDynGap, p);
-    NyxToggle("Dynamic thickness", &g_cfg.xhDynThick, p);
-    NyxToggle("Dynamic color", &g_cfg.xhDynColor, p);
-    NyxToggle("Pulsate", &g_cfg.xhPulse, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.xhPulse);
-    NyxSliderFloat("Pulse speed##xh", &g_cfg.xhPulseSpeed, 0.2f, 5.f, "%.1f");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Spin", &g_cfg.xhSpin, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.xhSpin);
-    NyxSliderFloat("Spin speed##xh", &g_cfg.xhSpinSpeed, 10.f, 720.f, "%.0f deg/s");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Rainbow", &g_cfg.xhRainbow, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.xhRainbow);
-    NyxSliderFloat("Rainbow speed##xh", &g_cfg.xhRainbowSpeed, 0.1f, 10.f, "%.1f");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-}
-
-static void DrawPlayersTab(const NyxPalette& p)
-{
-    NyxSection("PLAYER LIST", &p);
-    ImGui::TextDisabled("%zu tracked - mark to whitelist (combat skips) or blacklist (priority)", g_players.size());
-    if (g_players.empty())
+    if (NyxModuleRow("BoxESP", &g_cfg.espBox, p))
     {
-        ImGui::TextDisabled("No players tracked - attach + focus Roblox first");
-        return;
+        const char* boxMeths[] = { "2D", "3D" };
+        NyxCombo("Method##boxm", &g_cfg.espBoxMethod, boxMeths, 2);
+        NyxColorRow("Box color##bcol", g_cfg.espBoxColor);
+        NyxColorRow("Team##tcol", g_cfg.espTeamCol);
+        NyxColorRow("Enemy##ecol", g_cfg.espEnemyCol);
+        ImGui::Spacing();
     }
-    ImGui::BeginChild("##plist", { 0.f, 0.f }, true);
-    for (auto& pb : g_players)
+    NyxModuleRow("NameESP", &g_cfg.espName, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("Distance", &g_cfg.espDistance, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("HealthBar", &g_cfg.espHealth, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("Snaplines", &g_cfg.espSnaplines, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("TeamCheck", &g_cfg.espTeamCheck, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("ShowTeammates", &g_cfg.espShowTeammates, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("ToolESP", &g_cfg.espTool, p,
+        { nullptr, nullptr, nullptr, "Held-tool label above enemies.", false });
+    if (NyxModuleRow("TeamTag", &g_cfg.espTeamEsp, p))
     {
-        ImGui::PushID((int)(intptr_t)(pb.playerAddr ? pb.playerAddr : pb.headAddr));
-        bool wl = g_whitelist.count(pb.playerAddr) != 0;
-        bool bl = g_blacklist.count(pb.playerAddr) != 0;
-        ImVec4 nameCol = bl ? ImVec4(1.f, 0.35f, 0.35f, 1.f)
-                     : wl ? ImVec4(0.4f, 0.9f, 0.5f, 1.f)
-                     : pb.teammate ? ImVec4(0.5f, 0.8f, 0.6f, 1.f)
-                     : ImVec4(0.95f, 0.95f, 1.f, 1.f);
-        ImGui::PushStyleColor(ImGuiCol_Text, nameCol);
-        ImGui::AlignTextToFramePadding();
-        char label[96];
-        std::snprintf(label, sizeof(label), "%s%s (%.0fm)", pb.name.c_str(),
-                      pb.isNpc ? " [NPC]" : "", pb.dist);
-        ImGui::TextUnformatted(label);
-        ImGui::PopStyleColor();
-        ImGui::SameLine();
-        float avail = ImGui::GetContentRegionAvail().x;
-        const float bw = 42.f, gap = ImGui::GetStyle().ItemSpacing.x;
-        float rowW = bw * 7.f + gap * 6.f;
-        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - rowW);
-        if (ImGui::SmallButton("TP")) TeleportToPlayer(pb.playerAddr);
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Spec"))
-            g_spectateTarget = (g_spectateTarget == pb.playerAddr) ? 0 : pb.playerAddr;
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Orbit"))
-            g_orbitTarget = (g_orbitTarget == pb.playerAddr) ? 0 : pb.playerAddr;
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Hump"))
-            g_humpTarget = (g_humpTarget == pb.playerAddr) ? 0 : pb.playerAddr;
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Head"))
-            g_headTopTarget = (g_headTopTarget == pb.playerAddr) ? 0 : pb.playerAddr;
-        ImGui::SameLine();
-        if (ImGui::SmallButton(wl ? "WL-" : "WL"))
-        {
-            if (wl) g_whitelist.erase(pb.playerAddr); else g_whitelist.insert(pb.playerAddr);
-        }
-        ImGui::SameLine();
-        if (ImGui::SmallButton(bl ? "BL-" : "BL"))
-        {
-            if (bl) g_blacklist.erase(pb.playerAddr); else g_blacklist.insert(pb.playerAddr);
-        }
-        ImGui::PopID();
+        const char* teamPos[] = { "Above name", "Below box" };
+        NyxCombo("Position##tpos", &g_cfg.espTeamPos, teamPos, 2);
+        ImGui::Spacing();
     }
-    ImGui::EndChild();
-    NyxSliderFloat("Orbit speed", &g_cfg.orbitSpeed, 0.5f, 20.f, "%.1f");
+    if (NyxModuleRow("HeadShape", &g_cfg.espHead3d, p))
+    {
+        const char* shapeKinds[] = { "Box", "Sphere" };
+        NyxCombo("Head##hshape", &g_cfg.espHeadShape, shapeKinds, 2);
+        ImGui::Spacing();
+    }
+    if (NyxModuleRow("ChestShape", &g_cfg.espChest3d, p))
+    {
+        const char* shapeKinds[] = { "Box", "Sphere" };
+        NyxCombo("Chest##cshape", &g_cfg.espChestShape, shapeKinds, 2);
+        ImGui::Spacing();
+    }
+    NyxModuleRow("Radar", &g_cfg.espRadar, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("KitESP", &g_cfg.espKit, p,
+        { nullptr, nullptr, nullptr,
+          "Kit names come from each player's PlayingAsKit(s) attribute.", false });
+    if (NyxModuleRow("HitboxESP", &g_cfg.espHitbox, p))
+    {
+        NyxSliderFloat("Dist##hb", &g_cfg.espHitboxDist, 10.f, 500.f, "%.0f st");
+        const char* hbCols[] = { "Red", "Accent", "White" };
+        NyxCombo("Color##hbcol", &g_cfg.espHitboxColor, hbCols, 3);
+        ImGui::Spacing();
+    }
+    if (NyxModuleRow("ObjectESP", &g_cfg.objEsp, p))
+    {
+        NyxSliderFloat("Dist##obj", &g_cfg.objEspDist, 10.f, 1000.f, "%.0f st");
+        ImGui::Spacing();
+    }
+    NyxModuleRow("VisibleOnly", &g_cfg.espVisCheck, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("VisRays", &g_cfg.espVisRay, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("Chams", &g_cfg.espChams, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("Skeleton", &g_cfg.espSkeleton, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("VelocityTrails", &g_cfg.espVelocity, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("Trails", &g_cfg.espTrails, p, { nullptr, nullptr, nullptr, nullptr, false });
+    if (NyxModuleRow("LookLines", &g_cfg.espLookLine, p))
+    {
+        NyxColorRow("Look color##lkcol", g_cfg.espLookColor);
+        ImGui::Spacing();
+    }
+    NyxModuleRow("DirArrows", &g_cfg.espDirArrow, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("Beacons", &g_cfg.espBeacons, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("PingWaves", &g_cfg.espPingWave, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("OffscreenArrows", &g_cfg.espOffscreen, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("DickESP", &g_cfg.espDick, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("LocalCircle", &g_cfg.espLocalCircle, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("LocalHighlight", &g_cfg.espHighlightLocal, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("BedESP", &g_cfg.cvBedEsp, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("ChestESP", &g_cfg.cvStorageEsp, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("ItemAmount", &g_cfg.cvItemAmount, p,
+        { nullptr, nullptr, nullptr, "'x{Amount}' suffix on item drops.", false });
+    NyxModuleRow("HealthHUD", &g_cfg.cvHealthHud, p,
+        { nullptr, nullptr, nullptr, "Centered health readout.", false });
+
+    if (NyxModuleRow("Crosshair", &g_cfg.xhOn, p))
+    {
+        const char* xhTypes[] = { "Cross", "Dot", "Circle", "Cross + Dot" };
+        NyxCombo("Type##xh", &g_cfg.xhType, xhTypes, 4);
+        NyxSliderFloat("Size##xh", &g_cfg.xhSize, 2.f, 60.f, "%.0f px");
+        NyxSliderFloat("Thickness##xh", &g_cfg.xhThick, 0.5f, 10.f, "%.1f px");
+        NyxSliderFloat("Gap##xh", &g_cfg.xhGap, 0.f, 40.f, "%.0f px");
+        NyxSliderFloat("Rotation##xh", &g_cfg.xhRot, 0.f, 360.f, "%.0f deg");
+        NyxSliderFloat("Opacity##xh", &g_cfg.xhAlpha, 0.1f, 1.f, "%.2f");
+        NyxOptToggle("Center dot", &g_cfg.xhDot, p);
+        NyxColorRow("Color##xhc", g_cfg.xhColor);
+        NyxColorRow("Outline##xho", g_cfg.xhOutColor);
+        NyxColorRow("Shadow##xhs", g_cfg.xhShadowColor);
+        NyxSliderFloat("Outline thick##xh", &g_cfg.xhOutThick, 0.f, 5.f, "%.1f px");
+        NyxSliderFloat("Shadow offset##xh", &g_cfg.xhShadow, 0.f, 8.f, "%.1f px");
+        NyxSliderFloat("Shadow alpha##xh", &g_cfg.xhShadowA, 0.f, 1.f, "%.2f");
+        NyxOptToggle("Gradient", &g_cfg.xhUseGrad, p);
+        ImGui::BeginDisabled(!g_cfg.xhUseGrad);
+        NyxColorRow("Grad A##xhga", g_cfg.xhGradA);
+        NyxColorRow("Grad B##xhgb", g_cfg.xhGradB);
+        ImGui::EndDisabled();
+        NyxOptToggle("Dynamic gap", &g_cfg.xhDynGap, p);
+        NyxOptToggle("Dynamic thickness", &g_cfg.xhDynThick, p);
+        NyxOptToggle("Dynamic color", &g_cfg.xhDynColor, p);
+        NyxOptToggle("Pulsate", &g_cfg.xhPulse, p);
+        ImGui::BeginDisabled(!g_cfg.xhPulse);
+        NyxSliderFloat("Pulse speed##xh", &g_cfg.xhPulseSpeed, 0.2f, 5.f, "%.1f");
+        ImGui::EndDisabled();
+        NyxOptToggle("Spin##xhspin", &g_cfg.xhSpin, p);
+        ImGui::BeginDisabled(!g_cfg.xhSpin);
+        NyxSliderFloat("Spin speed##xh", &g_cfg.xhSpinSpeed, 10.f, 720.f, "%.0f deg/s");
+        ImGui::EndDisabled();
+        NyxOptToggle("Rainbow##xhrain", &g_cfg.xhRainbow, p);
+        ImGui::BeginDisabled(!g_cfg.xhRainbow);
+        NyxSliderFloat("Rainbow speed##xh", &g_cfg.xhRainbowSpeed, 0.1f, 10.f, "%.1f");
+        ImGui::EndDisabled();
+        ImGui::Spacing();
+    }
 }
 
-// explorer state - lazy instance tree inside the game tab
+// ------------------------------------------------------------------ world --
+static void CatWorld(const NyxPalette& p)
+{
+    NyxModuleRow("CoordsHUD", &g_cfg.coordsHud, p, { nullptr, nullptr, nullptr, nullptr, false });
+    if (NyxModuleRow("FOVChanger", &g_cfg.customFov, p))
+    {
+        NyxSliderFloat("FOV##cam", &g_cfg.fovValue, 30.f, 120.f, "%.0f");
+        ImGui::Spacing();
+    }
+    NyxModuleRow("VSync", &g_cfg.vsync, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("NoFog", &g_cfg.mxNoFog, p, { nullptr, nullptr, nullptr, nullptr, false });
+    if (NyxModuleRow("InstantLumen", &g_cfg.mxBrightnessOn, p,
+            { nullptr, nullptr, nullptr, "Brightness multiplier." }))
+    {
+        NyxSliderFloat("Amount##br", &g_cfg.mxBrightness, 0.f, 10.f, "%.1f");
+        ImGui::Spacing();
+    }
+    if (NyxModuleRow("Exposure", &g_cfg.mxExposureOn, p))
+    {
+        NyxSliderFloat("Amount##ex", &g_cfg.mxExposure, -5.f, 5.f, "%.1f");
+        ImGui::Spacing();
+    }
+    NyxModuleRow("Viewmodel", &g_cfg.mxViewmodel, p, { nullptr, nullptr, nullptr, nullptr, false });
+    NyxModuleRow("WatermarkColor", &g_cfg.watermarkUseCustom, p, { nullptr, nullptr, nullptr, nullptr, false });
+    if (g_cfg.watermarkUseCustom)
+        ImGui::ColorEdit3("##wmcol", g_cfg.watermarkColor,
+            ImGuiColorEditFlags_NoInputs);
+
+    if (NyxModuleRow("GameDetect", &g_cfg.gameDetect, p))
+    {
+        NyxOptToggle("Auto-load config per game", &g_cfg.gameAutoLoad, p);
+        NyxOptToggle("Notifications", &g_cfg.gameNotify, p);
+        ImGui::TextDisabled("placeId: %llu   bedwars: %s",
+            (unsigned long long)g_lastPlaceId,
+            g_isBedWars == 1 ? "yes" : (g_isBedWars == 0 ? "no" : "unknown"));
+        bool fav = g_lastPlaceId &&
+            std::find(g_cfg.gameFavs.begin(), g_cfg.gameFavs.end(), g_lastPlaceId) != g_cfg.gameFavs.end();
+        if (NyxButton(fav ? "Unfavorite place" : "Favorite place", { 0.f, 24.f }))
+        {
+            if (g_lastPlaceId)
+            {
+                if (fav) g_cfg.gameFavs.erase(
+                    std::find(g_cfg.gameFavs.begin(), g_cfg.gameFavs.end(), g_lastPlaceId));
+                else g_cfg.gameFavs.push_back(g_lastPlaceId);
+                config::Save();
+            }
+        }
+        if (NyxButton("Save config for this place", { 0.f, 24.f }))
+        {
+            if (g_lastPlaceId)
+            {
+                const auto path = config::ProfilePath(std::to_string(g_lastPlaceId));
+                Notify(config::Save(path) ? "saved config for this place" : "config save failed");
+            }
+        }
+        if (!g_cfg.gameFavs.empty())
+        {
+            ImGui::TextDisabled("favorites:");
+            for (auto id : g_cfg.gameFavs)
+                ImGui::TextDisabled("  %llu%s", (unsigned long long)id,
+                    id == g_lastPlaceId ? "  (current)" : "");
+        }
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("Teleport", nullptr, p))
+    {
+        NyxSliderFloat("TP height", &g_cfg.tpHeight, 0.f, 50.f, "%.0f st");
+        NyxOptToggle("Face destination", &g_cfg.tpFace, p);
+        ImGui::Spacing();
+    }
+}
+
+// ---------------------------------------------------------------- utility --
+// explorer state - lazy instance tree inside the utility window
 static std::map<uintptr_t, std::vector<Instance>> g_exKids;
 static std::unordered_set<uintptr_t> g_exExpanded;
 static uintptr_t g_exSel = 0;
@@ -5546,95 +5516,61 @@ static void ExplorerNode(Instance in, int depth, const NyxPalette& p)
     ImGui::PopID();
 }
 
-static void DrawGameTab(const NyxPalette& p)
+static void CatUtility(const NyxPalette& p)
 {
-    NyxSection("DISPLAY", &p);
-    NyxToggle("Coordinates HUD", &g_cfg.coordsHud, p);
-    NyxToggle("Custom FOV", &g_cfg.customFov, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.customFov);
-    NyxSliderFloat("FOV##cam", &g_cfg.fovValue, 30.f, 120.f, "%.0f");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("VSync", &g_cfg.vsync, p);
-    NyxToggle("Custom watermark color", &g_cfg.watermarkUseCustom, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.watermarkUseCustom);
-    ImGui::ColorEdit3("##wmcol", g_cfg.watermarkColor,
-        ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel);
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-
-    NyxSection("GAME DETECTION", &p);
-    NyxToggle("Detect game", &g_cfg.gameDetect, p);
-    NyxToggle("Auto-load config per game", &g_cfg.gameAutoLoad, p);
-    NyxToggle("Notifications", &g_cfg.gameNotify, p);
-    ImGui::TextDisabled("placeId: %llu   bedwars: %s",
-        (unsigned long long)g_lastPlaceId,
-        g_isBedWars == 1 ? "yes" : (g_isBedWars == 0 ? "no" : "unknown"));
+    if (NyxModuleRow("BedAlarm", &g_cfg.mxBedAlarm, p,
+            { nullptr, nullptr, nullptr,
+              "Marks your bed as the one closest to where you respawn." }))
     {
-        bool fav = g_lastPlaceId &&
-            std::find(g_cfg.gameFavs.begin(), g_cfg.gameFavs.end(), g_lastPlaceId) != g_cfg.gameFavs.end();
-        float avail = ImGui::GetContentRegionAvail().x;
-        float half = (avail - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-        if (NyxButton(fav ? "Unfavorite place" : "Favorite place", { half, 26.f }))
-        {
-            if (g_lastPlaceId)
-            {
-                if (fav) g_cfg.gameFavs.erase(
-                    std::find(g_cfg.gameFavs.begin(), g_cfg.gameFavs.end(), g_lastPlaceId));
-                else g_cfg.gameFavs.push_back(g_lastPlaceId);
-                config::Save();
-            }
-        }
-        ImGui::SameLine();
-        if (NyxButton("Save config for this place", { half, 26.f }))
-        {
-            if (g_lastPlaceId)
-            {
-                const auto path = config::ProfilePath(std::to_string(g_lastPlaceId));
-                Notify(config::Save(path) ? "saved config for this place" : "config save failed");
-            }
-        }
-        if (!g_cfg.gameFavs.empty())
-        {
-            ImGui::TextDisabled("favorites:");
-            for (auto id : g_cfg.gameFavs)
-                ImGui::TextDisabled("  %llu%s", (unsigned long long)id,
-                    id == g_lastPlaceId ? "  (current)" : "");
-        }
+        NyxSliderFloat("Alarm radius##ba", &g_cfg.mxBedAlarmRadius, 5.f, 100.f, "%.0f st");
+        ImGui::Spacing();
+    }
+    NyxModuleRow("PearlAlert", &g_cfg.mxPearlAlert, p,
+        { nullptr, nullptr, nullptr, "Icon above enemies holding a telepearl.", false });
+    NyxModuleRow("ShowAffects", &g_cfg.mxShowAffects, p,
+        { nullptr, nullptr, nullptr, "Status-effect icons above enemies.", false });
+    NyxModuleRow("RecallSpy", &g_cfg.mxRecallSpy, p,
+        { nullptr, nullptr, nullptr, "'Recalling' label above recalling players.", false });
+    NyxModuleRow("InventoryESP", &g_cfg.mxInventoryEsp, p,
+        { nullptr, nullptr, nullptr, "Enemy armor + held item beside the box.", false });
+    NyxModuleRow("Counter", &g_cfg.mxCounter, p,
+        { nullptr, nullptr, nullptr, "Counts of scanned esp objects in a panel.", false });
+    NyxModuleRow("BedDefense", &g_cfg.mxBedDefense, p,
+        { nullptr, nullptr, nullptr, "Defense blocks + count above beds.", false });
+    if (NyxModuleRow("CyclerNotify", &g_cfg.mxCyclerNotify, p,
+            { nullptr, nullptr, nullptr, "Toast N sec before a gen drops." }))
+    {
+        NyxSliderFloat("Notify early##cy", &g_cfg.mxCyclerEarly, 0.5f, 10.f, "%.1f s");
+        ImGui::Spacing();
     }
 
-    NyxSection("ANTI-CHEAT", &p);
-    if (NyxButton("Analyze anti-cheat", { 0.f, 26.f }))
+    if (NyxModuleRow("Spectate", nullptr, p))
     {
-        // heuristic scan of workspace + datamodel roots for known
-        // anti-cheat module names (adonis, hd admin ac, kronos etc.)
-        static const char* acNames[] = {
-            "anticheat", "anti-cheat", "adonis", "kronos", "sentinel",
-            "vanguard", "ac_", "_ac", "guard", "watchdog"
-        };
-        int hits = 0;
-        std::string found;
-        auto& w = sdk::Get();
-        uintptr_t roots[2] = { w.workspace, w.dataModel };
-        for (uintptr_t r : roots)
+        const char* preview = "Off";
+        if (g_cfg.mxSpectate >= 0 && g_cfg.mxSpectate < (int)g_players.size())
+            preview = g_players[g_cfg.mxSpectate].name.c_str();
+        if (ImGui::BeginCombo("##spect", preview))
         {
-            if (!r) continue;
-            for (auto& c : Instance(r).GetChildren())
+            if (ImGui::Selectable("Off", g_cfg.mxSpectate < 0)) g_cfg.mxSpectate = -1;
+            for (int i = 0; i < (int)g_players.size() && i < 24; i++)
             {
-                std::string cn = c.GetName();
-                for (auto& ch : cn) ch = (char)tolower((unsigned char)ch);
-                for (auto* n : acNames)
-                    if (cn.find(n) != std::string::npos)
-                    { hits++; found = c.GetName(); break; }
+                if (g_players[i].isNpc) continue;
+                if (ImGui::Selectable(g_players[i].name.c_str(), g_cfg.mxSpectate == i))
+                    g_cfg.mxSpectate = i;
             }
+            ImGui::EndCombo();
         }
-        if (hits) Notify(std::string("anti-cheat likely present: ") + found);
-        else Notify("no known anti-cheat modules found");
+        if (!g_mem.IsAttached())
+            ImGui::TextDisabled("attach to Roblox to list players");
+        ImGui::Spacing();
     }
 
-    NyxSection("EXPLORER", &p);
+    NyxModuleRow("AutoCollect", &g_cfg.mxAutoCollect, p,
+        { nullptr, nullptr, nullptr,
+          "Presses E near metals / bees / stars.", false });
+
+    if (NyxModuleRow("Explorer", nullptr, p,
+            { nullptr, nullptr, nullptr, "Lazy instance tree of the datamodel." }))
     {
         float avail = ImGui::GetContentRegionAvail().x;
         float half = (avail - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
@@ -5661,8 +5597,6 @@ static void DrawGameTab(const NyxPalette& p)
             }
         }
         ImGui::EndDisabled();
-        NyxSliderFloat("TP height", &g_cfg.tpHeight, 0.f, 50.f, "%.0f st");
-        NyxToggle("Face destination", &g_cfg.tpFace, p);
         auto& w = sdk::Get();
         if (w.dataModel)
         {
@@ -5671,173 +5605,111 @@ static void DrawGameTab(const NyxPalette& p)
                 ExplorerNode(svc, 0, p);
             ImGui::EndChild();
         }
+        else ImGui::TextDisabled("attach first");
+        ImGui::Spacing();
     }
 
-    NyxSection("DANGER", &p);
+    if (NyxModuleRow("AntiCheatScan", nullptr, p,
+            { nullptr, nullptr, nullptr,
+              "Heuristic scan for known anti-cheat module names." }))
     {
-        static bool s_armedKill = false;
-        if (NyxButton(s_armedKill ? "Click again to kill Roblox" : "Kill Roblox",
-                      { 0.f, 26.f }, true, &p))
+        if (NyxButton("Analyze anti-cheat", { 0.f, 26.f }))
         {
-            if (!s_armedKill) s_armedKill = true;
-            else
+            // heuristic scan of workspace + datamodel roots for known
+            // anti-cheat module names (adonis, hd admin ac, kronos etc.)
+            static const char* acNames[] = {
+                "anticheat", "anti-cheat", "adonis", "kronos", "sentinel",
+                "vanguard", "ac_", "_ac", "guard", "watchdog"
+            };
+            int hits = 0;
+            std::string found;
+            auto& w = sdk::Get();
+            uintptr_t roots[2] = { w.workspace, w.dataModel };
+            for (uintptr_t r : roots)
             {
-                s_armedKill = false;
-                if (g_mem.pid)
+                if (!r) continue;
+                for (auto& c : Instance(r).GetChildren())
                 {
-                    HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, g_mem.pid);
-                    if (h)
-                    {
-                        TerminateProcess(h, 0);
-                        CloseHandle(h);
-                        Notify("roblox terminated");
-                    }
+                    std::string cn = c.GetName();
+                    for (auto& ch : cn) ch = (char)tolower((unsigned char)ch);
+                    for (auto* n : acNames)
+                        if (cn.find(n) != std::string::npos)
+                        { hits++; found = c.GetName(); break; }
                 }
             }
+            if (hits) Notify(std::string("anti-cheat likely present: ") + found);
+            else Notify("no known anti-cheat modules found");
         }
+        ImGui::Spacing();
     }
 }
 
-// ----------------------------------------------------------- minexe tab --
-static void DrawMinexeTab(const NyxPalette& p)
+// ---------------------------------------------------------------- players --
+static void CatPlayers(const NyxPalette& p)
 {
-    NyxSection("BLATANT", &p);
-    NyxToggle("Fling", &g_cfg.mxFling, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.mxFling);
-    NyxSliderFloat("Spin power##fl", &g_cfg.mxFlingPower, 10.f, 500.f, "%.0f rad/s");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Freecam", &g_cfg.mxFreecam, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.mxFreecam);
-    if (NyxKeyRow("Key##fc", "fc_key", &g_cfg.mxFreecamKey, VkName, p)) config::Save();
-    NyxCombo("Mode##fcm", &g_cfg.mxFreecamMode, kActModes, 3);
-    NyxSliderFloat("Speed##fc", &g_cfg.mxFreecamSpeed, 5.f, 300.f, "%.0f st/s");
-    ImGui::TextDisabled("WASD + Space/Ctrl; hold Shift to go slower.");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Headless", &g_cfg.mxHeadless, p);
-    NyxToggle("Auto collect (E)", &g_cfg.mxAutoCollect, p);
-    ImGui::TextDisabled("Presses E near metals / bees / stars.");
+    if (NyxModuleRow("PlayerList", nullptr, p,
+            { nullptr, nullptr, nullptr,
+              "Mark to whitelist (combat skips) or blacklist (priority).",
+              true, true }))
     {
-        ImGui::TextUnformatted("Spectate");
-        const char* preview = "Off";
-        if (g_cfg.mxSpectate >= 0 && g_cfg.mxSpectate < (int)g_players.size())
-            preview = g_players[g_cfg.mxSpectate].name.c_str();
-        if (ImGui::BeginCombo("##spect", preview))
+        ImGui::TextDisabled("%zu tracked", g_players.size());
+        if (g_players.empty())
+            ImGui::TextDisabled("No players tracked - attach + focus Roblox first");
+        else
         {
-            if (ImGui::Selectable("Off", g_cfg.mxSpectate < 0)) g_cfg.mxSpectate = -1;
-            for (int i = 0; i < (int)g_players.size() && i < 24; i++)
+            ImGui::BeginChild("##plist", { 0.f, 200.f }, true);
+            for (auto& pb : g_players)
             {
-                if (g_players[i].isNpc) continue;
-                if (ImGui::Selectable(g_players[i].name.c_str(), g_cfg.mxSpectate == i))
-                    g_cfg.mxSpectate = i;
-            }
-            ImGui::EndCombo();
-        }
-        if (!g_mem.IsAttached())
-            ImGui::TextDisabled("attach to Roblox to list players");
-    }
-
-    NyxSection("WORLD", &p);
-    NyxToggle("No fog", &g_cfg.mxNoFog, p);
-    NyxToggle("Brightness", &g_cfg.mxBrightnessOn, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.mxBrightnessOn);
-    NyxSliderFloat("Amount##br", &g_cfg.mxBrightness, 0.f, 10.f, "%.1f");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-    NyxToggle("Exposure", &g_cfg.mxExposureOn, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.mxExposureOn);
-    NyxSliderFloat("Amount##ex", &g_cfg.mxExposure, -5.f, 5.f, "%.1f");
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-
-    NyxSection("OVERLAY", &p);
-    NyxToggle("Hybrid mode", &g_cfg.mxHybrid, p);
-    ImGui::TextDisabled("Maps NyxInternal.dll into Roblox (manual map).");
-    ImGui::TextDisabled("%s", hybrid::Active() ? "payload: ACTIVE" :
-        (g_cfg.mxHybrid ? "payload: waiting for attach..." : "payload: not running"));
-    {
-        // hybrid-dependent: disabled + auto-forced-off unless the payload is
-        // live (min.exe gates its hybrid features the same way)
-        bool hyb = HybridReady();
-        ImGui::Indent(12.f);
-        ImGui::BeginDisabled(!hyb);
-        bool hw = g_cfg.mxHybridWrites;
-        if (NyxToggle("In-process writes##hyb", &hw, p)) { g_cfg.mxHybridWrites = hw; config::Save(); }
-        ImGui::EndDisabled();
-        ImGui::Unindent(12.f);
-        ImGui::TextDisabled(hyb ? "(Hybrid) hitbox writes run inside the game process."
-                                : "(Hybrid) requires Hybrid mode + live payload.");
-    }
-    NyxToggle("Info bar", &g_cfg.mxInfoBar, p);
-    ImGui::TextDisabled("FPS + session time + name while menu is open.");
-    NyxToggle("Hide console", &g_cfg.mxHideConsole, p);
-    NyxToggle("Menu at refresh rate", &g_cfg.mxMenuRefresh, p);
-    {
-        float fps = (float)g_cfg.mxOverlayFps;
-        if (NyxSliderFloat("Overlay FPS##mx", &fps, 30.f, 500.f, "%.0f"))
-            g_cfg.mxOverlayFps = (int)fps;
-    }
-    ImGui::TextDisabled("Frame cap while the menu is closed.");
-}
-
-static void DrawKeybindsTab(const NyxPalette& p)
-{
-    NyxSection("COMBAT BINDS", &p);
-    if (NyxKeyRow("Aimbot", "binds_aim", &g_cfg.aimbotKey, VkName, p)) config::Save();
-    NyxCombo("Aimbot mode##binds_aimmode", &g_cfg.aimbotMode, kActModes, 3);
-    if (NyxKeyRow("Killaura", "binds_ka", &g_cfg.killauraKey, VkName, p)) config::Save();
-    NyxCombo("Killaura mode##binds_kamode", &g_cfg.killauraMode, kActModes, 3);
-    if (NyxKeyRow("Hitbox", "binds_hbx", &g_cfg.hitboxKey, VkName, p)) config::Save();
-    NyxCombo("Hitbox mode##binds_hbxmode", &g_cfg.hitboxMode, kActModes, 3);
-
-    NyxSection("MOVEMENT BINDS", &p);
-    if (NyxKeyRow("Fly", "binds_fly", &g_cfg.flyKey, VkName, p)) config::Save();
-    if (NyxKeyRow("Spin", "binds_spin", &g_cfg.spinKey, VkName, p)) config::Save();
-
-    NyxSection("EXPLOIT BINDS", &p);
-    if (NyxKeyRow("Noclip", "binds_nc", &g_cfg.noclipKey, VkName, p)) config::Save();
-    if (NyxKeyRow("Inf jump", "binds_ij", &g_cfg.infJumpKey, VkName, p)) config::Save();
-    if (NyxKeyRow("Float", "binds_fl", &g_cfg.floatKey, VkName, p)) config::Save();
-    if (NyxKeyRow("High TP", "binds_htp", &g_cfg.highTpKey, VkName, p)) config::Save();
-    if (NyxKeyRow("Mass TP", "binds_mtp", &g_cfg.massTpKey, VkName, p)) config::Save();
-
-    NyxSection("MENU", &p);
-    if (NyxKeyRow("Menu key", "binds_menu", &g_cfg.menuKey, VkName, p)) config::Save();
-    ImGui::TextDisabled("INSERT always toggles the menu too");
-    ImGui::Spacing();
-    ImGui::TextDisabled("Click a bind, then press a key. Esc cancels, Del clears.");
-
-    const struct { const char* name; int vk; } binds[] = {
-        { "Aimbot", g_cfg.aimbotKey }, { "Killaura", g_cfg.killauraKey },
-        { "Hitbox", g_cfg.hitboxKey }, { "Fly", g_cfg.flyKey },
-        { "Spin", g_cfg.spinKey }, { "Menu", g_cfg.menuKey },
-        { "Noclip", g_cfg.noclipKey }, { "InfJump", g_cfg.infJumpKey },
-        { "Float", g_cfg.floatKey }, { "HighTP", g_cfg.highTpKey },
-        { "MassTP", g_cfg.massTpKey },
-    };
-    for (int i = 0; i < 11; ++i)
-    {
-        if (binds[i].vk == 0) continue;
-        for (int j = i + 1; j < 11; ++j)
-        {
-            if (binds[j].vk == binds[i].vk)
-            {
-                ImGui::PushStyleColor(ImGuiCol_Text, p.red);
-                ImGui::Text("%s and %s share key [%s]", binds[i].name, binds[j].name, VkName(binds[i].vk));
+                ImGui::PushID((int)(intptr_t)(pb.playerAddr ? pb.playerAddr : pb.headAddr));
+                bool wl = g_whitelist.count(pb.playerAddr) != 0;
+                bool bl = g_blacklist.count(pb.playerAddr) != 0;
+                ImVec4 nameCol = bl ? ImVec4(1.f, 0.35f, 0.35f, 1.f)
+                             : wl ? ImVec4(0.4f, 0.9f, 0.5f, 1.f)
+                             : pb.teammate ? ImVec4(0.5f, 0.8f, 0.6f, 1.f)
+                             : ImVec4(0.95f, 0.95f, 1.f, 1.f);
+                ImGui::PushStyleColor(ImGuiCol_Text, nameCol);
+                ImGui::AlignTextToFramePadding();
+                char label[96];
+                std::snprintf(label, sizeof(label), "%s%s (%.0fm)", pb.name.c_str(),
+                              pb.isNpc ? " [NPC]" : "", pb.dist);
+                ImGui::TextUnformatted(label);
                 ImGui::PopStyleColor();
+                if (ImGui::SmallButton("TP")) TeleportToPlayer(pb.playerAddr);
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Spec"))
+                    g_spectateTarget = (g_spectateTarget == pb.playerAddr) ? 0 : pb.playerAddr;
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Orbit"))
+                    g_orbitTarget = (g_orbitTarget == pb.playerAddr) ? 0 : pb.playerAddr;
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Hump"))
+                    g_humpTarget = (g_humpTarget == pb.playerAddr) ? 0 : pb.playerAddr;
+                ImGui::SameLine();
+                if (ImGui::SmallButton("Head"))
+                    g_headTopTarget = (g_headTopTarget == pb.playerAddr) ? 0 : pb.playerAddr;
+                ImGui::SameLine();
+                if (ImGui::SmallButton(wl ? "WL-" : "WL"))
+                {
+                    if (wl) g_whitelist.erase(pb.playerAddr); else g_whitelist.insert(pb.playerAddr);
+                }
+                ImGui::SameLine();
+                if (ImGui::SmallButton(bl ? "BL-" : "BL"))
+                {
+                    if (bl) g_blacklist.erase(pb.playerAddr); else g_blacklist.insert(pb.playerAddr);
+                }
+                ImGui::PopID();
             }
+            ImGui::EndChild();
         }
+        NyxSliderFloat("Orbit speed", &g_cfg.orbitSpeed, 0.5f, 20.f, "%.1f");
+        ImGui::Spacing();
     }
 }
 
 static nyx::ui::Changelog s_changes{ .marker = config::Directory() / L"ui-changelog-seen.txt" };
 
-static void DrawConfigTab(const NyxPalette& p)
+// --------------------------------------------------------------- settings --
+static void CatSettings(const NyxPalette& p)
 {
     static char s_msg[160] = {};
     static double s_msgUntil = 0.0;
@@ -5848,178 +5720,220 @@ static void DrawConfigTab(const NyxPalette& p)
         s_msgErr = err;
     };
 
-    NyxSection("MENU", &p);
-    if (NyxMatches("View changelog") && NyxButton("View changelog"))
+    if (s_changes.visible)
     {
-        g_nyxSearch[0] = 0;
-        s_changes.Show();
+        s_changes.Draw(p, g_nyxFontBold);
+        return;
     }
-    NyxToggle("Animations", &g_cfg.uiAnimations, p);
-    ImGui::BeginDisabled(!g_cfg.uiAnimations);
-    NyxToggle("Fade animation", &g_cfg.uiFade, p);
-    NyxToggle("Particles", &g_cfg.uiParticles, p);
-    ImGui::EndDisabled();
 
-    NyxSection("ON-SCREEN HUD", &p);
-    NyxToggle("Show HUD on screen", &g_cfg.hudEnabled, p);
-    ImGui::TextDisabled("Master switch for the watermark, keybind list,");
-    ImGui::TextDisabled("FOV circle and debug ray drawn over the game.");
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.hudEnabled);
-    NyxToggle("Watermark (top-right)", &g_cfg.watermark, p);
-    NyxToggle("Active module list (right edge)", &g_cfg.moduleList, p);
-    NyxSection("BINDS", &p);
-    NyxToggle("Show keybind list", &g_cfg.keybindList, p);
-    ImGui::BeginDisabled(!g_cfg.keybindList);
-    NyxToggle("Show active binds only", &g_cfg.keybindActiveOnly, p);
-    NyxToggle("Lock position", &g_cfg.keybindLocked, p);
-    if (NyxMatches("Reset panel position") && NyxButton("Reset panel position"))
-        g_cfg.keybindX = g_cfg.keybindY = 0.f;
-    if (!g_cfg.keybindLocked)
-        ImGui::TextWrapped("Drag the Keybinds header, then click Lock. Save config to keep your layout.");
-    ImGui::EndDisabled();
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
+    if (NyxModuleRow("Menu", nullptr, p))
+    {
+        if (NyxMatches("View changelog") && NyxButton("View changelog"))
+        {
+            g_nyxSearch[0] = 0;
+            s_changes.Show();
+        }
+        NyxOptToggle("Animations", &g_cfg.uiAnimations, p);
+        ImGui::BeginDisabled(!g_cfg.uiAnimations);
+        NyxOptToggle("Fade animation", &g_cfg.uiFade, p);
+        NyxOptToggle("Particles", &g_cfg.uiParticles, p);
+        ImGui::EndDisabled();
+        NyxOptToggle("Hide console", &g_cfg.mxHideConsole, p);
+        NyxOptToggle("Menu at refresh rate", &g_cfg.mxMenuRefresh, p);
+        {
+            float fps = (float)g_cfg.mxOverlayFps;
+            if (NyxSliderFloat("Overlay FPS##mx", &fps, 30.f, 500.f, "%.0f"))
+                g_cfg.mxOverlayFps = (int)fps;
+        }
+        ImGui::TextDisabled("Frame cap while the menu is closed.");
+        ImGui::Spacing();
+    }
 
-    NyxSection("APPEARANCE", &p);
+    if (NyxModuleRow("On-screen HUD", &g_cfg.hudEnabled, p,
+            { nullptr, nullptr, nullptr,
+              "Master switch for the watermark, lists, FOV circle and debug ray." }))
+    {
+        NyxOptToggle("Watermark (top-right)", &g_cfg.watermark, p);
+        NyxOptToggle("Active module list (right edge)", &g_cfg.moduleList, p);
+        NyxOptToggle("Show keybind list", &g_cfg.keybindList, p);
+        ImGui::BeginDisabled(!g_cfg.keybindList);
+        NyxOptToggle("Show active binds only", &g_cfg.keybindActiveOnly, p);
+        NyxOptToggle("Lock position", &g_cfg.keybindLocked, p);
+        if (NyxMatches("Reset panel position") && NyxButton("Reset panel position"))
+            g_cfg.keybindX = g_cfg.keybindY = 0.f;
+        if (!g_cfg.keybindLocked)
+            ImGui::TextWrapped("Drag the Keybinds header, then click Lock. Save config to keep your layout.");
+        ImGui::EndDisabled();
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("Appearance", nullptr, p))
     {
         static const char* themeNames[] = {
             "Midnight", "Incognito", "Neon", "Light", "Vape", "Nyx", "Cherry", "Ocean", "Matcha", "Matcha V2", "VapeV4"
         };
-        ImGui::TextUnformatted("Theme");
-        float avail = ImGui::GetContentRegionAvail().x;
-        const float gap = ImGui::GetStyle().ItemSpacing.x;
-        float minimum = 1.f;
-        for (auto name : themeNames)
-            minimum = std::max(minimum, ImGui::CalcTextSize(name).x + 2 * ImGui::GetStyle().FramePadding.x);
-        const int columns = std::clamp(int((avail + gap) / (minimum + gap)), 1, 5);
-        float bw = (avail - gap * (columns - 1)) / columns;
-        for (int i = 0; i < IM_ARRAYSIZE(themeNames); ++i)
+        if (NyxMatches("Theme"))
         {
-            NyxPalette tp = GetPalette(i);
-            ImGui::PushStyleColor(ImGuiCol_Button, tp.bg2);
-            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, tp.headerHov);
-            ImGui::PushStyleColor(ImGuiCol_ButtonActive, tp.headerHov);
-            ImGui::PushStyleColor(ImGuiCol_Text, tp.text);
-            ImGui::PushID(i);
-            if (ImGui::Button(themeNames[i], { bw, 30.f }))
+            ImGui::TextUnformatted("Theme");
+            float avail = ImGui::GetContentRegionAvail().x;
+            const float gap = ImGui::GetStyle().ItemSpacing.x;
+            float minimum = 1.f;
+            for (auto name : themeNames)
+                minimum = std::max(minimum, ImGui::CalcTextSize(name).x + 2 * ImGui::GetStyle().FramePadding.x);
+            const int columns = std::clamp(int((avail + gap) / (minimum + gap)), 1, 2);
+            float bw = (avail - gap * (columns - 1)) / columns;
+            for (int i = 0; i < IM_ARRAYSIZE(themeNames); ++i)
             {
-                g_cfg.uiTheme = i;
+                NyxPalette tp = GetPalette(i);
+                ImGui::PushStyleColor(ImGuiCol_Button, tp.bg2);
+                ImGui::PushStyleColor(ImGuiCol_ButtonHovered, tp.headerHov);
+                ImGui::PushStyleColor(ImGuiCol_ButtonActive, tp.headerHov);
+                ImGui::PushStyleColor(ImGuiCol_Text, tp.text);
+                ImGui::PushID(i);
+                if (ImGui::Button(themeNames[i], { bw, 26.f }))
+                {
+                    g_cfg.uiTheme = i;
+                    config::Save();
+                }
+                ImGui::PopID();
+                ImGui::PopStyleColor(4);
+                if (g_cfg.uiTheme == i)
+                {
+                    ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
+                    ImGui::GetWindowDrawList()->AddRect(mn, mx,
+                        ImGui::ColorConvertFloat4ToU32(p.accent), 5.f, 0, 2.f);
+                }
+                if ((i + 1) % columns && i + 1 < IM_ARRAYSIZE(themeNames)) ImGui::SameLine();
+            }
+        }
+        if (NyxMatches("Interface colors")) nyx::ui::EditColors(p, g_cfg.uiColors);
+        NyxSliderFloat("Opacity", &g_cfg.uiOpacity, 0.55f, 1.f, "%.2f");
+        NyxSliderFloat("Scale##ui", &g_cfg.uiScale, 0.85f, 1.3f, "%.2f");
+        NyxOptToggle("Custom accent", &g_cfg.accentOverride, p);
+        ImGui::BeginDisabled(!g_cfg.accentOverride);
+        {
+            float labelW = NyxLabelW("Accent color");
+            NyxRowLabel("Accent color", labelW);
+            ImGui::ColorEdit3("##accent", g_cfg.accent,
+                ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel);
+            ImGui::SameLine();
+            if (ImGui::SmallButton("Reset##acc"))
+            {
+                NyxPalette def = GetPalette(g_cfg.uiTheme);
+                g_cfg.accent[0] = def.accent.x;
+                g_cfg.accent[1] = def.accent.y;
+                g_cfg.accent[2] = def.accent.z;
+            }
+        }
+        ImGui::EndDisabled();
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("Interface", nullptr, p))
+    {
+        if (NyxOptToggle("Streamproof", &g_cfg.streamproof, p))
+            g_overlay.ApplyStreamproof();
+        NyxOptToggle("Bedwars only (gate combat)", &g_cfg.bedwarsOnly, p);
+        if (NyxKeyRow("Menu key", "cfg_menu", &g_cfg.menuKey, VkName, p)) config::Save();
+        ImGui::TextDisabled("INSERT still toggles this menu");
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("Hybrid", &g_cfg.mxHybrid, p,
+            { nullptr, nullptr, hybrid::Active() ? "ACTIVE" : nullptr,
+              "Maps NyxInternal.dll into Roblox (manual map)." }))
+    {
+        ImGui::TextDisabled("%s", hybrid::Active() ? "payload: ACTIVE" :
+            (g_cfg.mxHybrid ? "payload: waiting for attach..." : "payload: not running"));
+        {
+            // hybrid-dependent: disabled + auto-forced-off unless the payload is
+            // live (min.exe gates its hybrid features the same way)
+            bool hyb = HybridReady();
+            ImGui::BeginDisabled(!hyb);
+            bool hw = g_cfg.mxHybridWrites;
+            if (NyxOptToggle("In-process writes##hyb", &hw, p)) { g_cfg.mxHybridWrites = hw; config::Save(); }
+            ImGui::EndDisabled();
+            ImGui::TextDisabled(hyb ? "(Hybrid) hitbox writes run inside the game process."
+                                    : "(Hybrid) requires Hybrid mode + live payload.");
+        }
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("Save / Load", nullptr, p))
+    {
+        ImGui::TextDisabled("Profiles are stored in the config folder beside the app.");
+        {
+            float avail = ImGui::GetContentRegionAvail().x;
+            float half = (avail - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+            if (NyxButton("Save config", { half, 28.f }))
+            {
+                bool ok = config::Save();
+                setMsg(ok ? "Saved config\\nyx.cfg" : "Save failed", !ok);
+            }
+            ImGui::SameLine();
+            if (NyxButton("Load config", { half, 28.f }))
+            {
+                bool ok = config::Load();
+                setMsg(ok ? "Loaded config\\nyx.cfg" : "Config not found - settings kept", !ok);
+            }
+        }
+        static char cfgName[64] = "default";
+        ImGui::InputTextWithHint("##cfgname", "Config name...", cfgName, sizeof(cfgName));
+        auto sanitize = [](const char* in, char* out, size_t outSz) {
+            size_t n = 0;
+            for (const char* s = in; *s && n + 1 < outSz; ++s)
+            {
+                char c = *s;
+                bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                          (c >= '0' && c <= '9') || c == '_' || c == '-';
+                if (ok) out[n++] = c;
+                if (n >= 24) break;
+            }
+            out[n] = '\0';
+            if (n == 0) std::snprintf(out, outSz, "default");
+        };
+        {
+            float avail = ImGui::GetContentRegionAvail().x;
+            float half = (avail - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+            if (NyxButton("Save named", { half, 28.f }))
+            {
+                char clean[32]; sanitize(cfgName, clean, sizeof(clean));
+                bool ok = config::Save(config::ProfilePath(clean));
+                setMsg(ok ? "Saved named config" : "Save failed", !ok);
+            }
+            ImGui::SameLine();
+            if (NyxButton("Load named", { half, 28.f }))
+            {
+                char clean[32]; sanitize(cfgName, clean, sizeof(clean));
+                bool ok = config::Load(config::ProfilePath(clean));
+                setMsg(ok ? "Loaded named config" : "Named config not found - settings kept", !ok);
+            }
+        }
+        {
+            // auto-load: the named config loads automatically at boot
+            float avail = ImGui::GetContentRegionAvail().x;
+            float half = (avail - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+            if (NyxButton("Set as auto-load", { half, 28.f }))
+            {
+                char clean[32]; sanitize(cfgName, clean, sizeof(clean));
+                g_cfg.autoload = clean;
                 config::Save();
+                setMsg("Auto-load set", false);
             }
-            ImGui::PopID();
-            ImGui::PopStyleColor(4);
-            if (g_cfg.uiTheme == i)
+            ImGui::SameLine();
+            if (NyxButton("Clear auto-load", { half, 28.f }))
             {
-                ImVec2 mn = ImGui::GetItemRectMin(), mx = ImGui::GetItemRectMax();
-                ImGui::GetWindowDrawList()->AddRect(mn, mx,
-                    ImGui::ColorConvertFloat4ToU32(p.accent), 5.f, 0, 2.f);
+                g_cfg.autoload.clear();
+                config::Save();
+                setMsg("Auto-load cleared", false);
             }
-            if ((i + 1) % columns && i + 1 < IM_ARRAYSIZE(themeNames)) ImGui::SameLine();
+            if (!g_cfg.autoload.empty())
+                ImGui::TextDisabled("auto-load: %s", g_cfg.autoload.c_str());
         }
-    }
-    if (NyxMatches("Interface colors")) nyx::ui::EditColors(p, g_cfg.uiColors);
-    NyxSliderFloat("Opacity", &g_cfg.uiOpacity, 0.55f, 1.f, "%.2f");
-    NyxSliderFloat("Scale##ui", &g_cfg.uiScale, 0.85f, 1.3f, "%.2f");
-    NyxToggle("Custom accent", &g_cfg.accentOverride, p);
-    ImGui::Indent(12.f);
-    ImGui::BeginDisabled(!g_cfg.accentOverride);
-    {
-        float labelW = NyxLabelW("Accent color");
-        NyxRowLabel("Accent color", labelW);
-        ImGui::ColorEdit3("##accent", g_cfg.accent,
-            ImGuiColorEditFlags_NoInputs | ImGuiColorEditFlags_NoLabel);
-        ImGui::SameLine();
-        if (ImGui::SmallButton("Reset##acc"))
-        {
-            NyxPalette def = GetPalette(g_cfg.uiTheme);
-            g_cfg.accent[0] = def.accent.x;
-            g_cfg.accent[1] = def.accent.y;
-            g_cfg.accent[2] = def.accent.z;
-        }
-    }
-    ImGui::EndDisabled();
-    ImGui::Unindent(12.f);
-
-    NyxSection("INTERFACE", &p);
-    if (NyxToggle("Streamproof", &g_cfg.streamproof, p))
-        g_overlay.ApplyStreamproof();
-    NyxToggle("Bedwars only (gate combat)", &g_cfg.bedwarsOnly, p);
-    if (NyxKeyRow("Menu key", "cfg_menu", &g_cfg.menuKey, VkName, p)) config::Save();
-    ImGui::TextDisabled("INSERT still toggles this menu");
-
-    NyxSection("SAVE / LOAD", &p);
-    ImGui::TextDisabled("Profiles are stored in the config folder beside the app.");
-    {
-        float avail = ImGui::GetContentRegionAvail().x;
-        float half = (avail - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-        if (NyxButton("Save config", { half, 28.f }))
-        {
-            bool ok = config::Save();
-            setMsg(ok ? "Saved config\\nyx.cfg" : "Save failed", !ok);
-        }
-        ImGui::SameLine();
-        if (NyxButton("Load config", { half, 28.f }))
-        {
-            bool ok = config::Load();
-            setMsg(ok ? "Loaded config\\nyx.cfg" : "Config not found - settings kept", !ok);
-        }
-    }
-    static char cfgName[64] = "default";
-    ImGui::InputTextWithHint("##cfgname", "Config name...", cfgName, sizeof(cfgName));
-    auto sanitize = [](const char* in, char* out, size_t outSz) {
-        size_t n = 0;
-        for (const char* s = in; *s && n + 1 < outSz; ++s)
-        {
-            char c = *s;
-            bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
-                      (c >= '0' && c <= '9') || c == '_' || c == '-';
-            if (ok) out[n++] = c;
-            if (n >= 24) break;
-        }
-        out[n] = '\0';
-        if (n == 0) std::snprintf(out, outSz, "default");
-    };
-    {
-        float avail = ImGui::GetContentRegionAvail().x;
-        float half = (avail - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-        if (NyxButton("Save named", { half, 28.f }))
-        {
-            char clean[32]; sanitize(cfgName, clean, sizeof(clean));
-            bool ok = config::Save(config::ProfilePath(clean));
-            setMsg(ok ? "Saved named config" : "Save failed", !ok);
-        }
-        ImGui::SameLine();
-        if (NyxButton("Load named", { half, 28.f }))
-        {
-            char clean[32]; sanitize(cfgName, clean, sizeof(clean));
-            bool ok = config::Load(config::ProfilePath(clean));
-            setMsg(ok ? "Loaded named config" : "Named config not found - settings kept", !ok);
-        }
-    }
-    {
-        // auto-load: the named config loads automatically at boot
-        float avail = ImGui::GetContentRegionAvail().x;
-        float half = (avail - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
-        if (NyxButton("Set as auto-load", { half, 28.f }))
-        {
-            char clean[32]; sanitize(cfgName, clean, sizeof(clean));
-            g_cfg.autoload = clean;
-            config::Save();
-            setMsg("Auto-load set", false);
-        }
-        ImGui::SameLine();
-        if (NyxButton("Clear auto-load", { half, 28.f }))
-        {
-            g_cfg.autoload.clear();
-            config::Save();
-            setMsg("Auto-load cleared", false);
-        }
-        if (!g_cfg.autoload.empty())
-            ImGui::TextDisabled("auto-load: %s", g_cfg.autoload.c_str());
+        ImGui::Spacing();
     }
 
-    NyxSection("EXISTING CONFIGS", &p);
+    if (NyxModuleRow("Existing configs", nullptr, p))
     {
         std::vector<std::string> files;
         std::error_code ec;
@@ -6037,9 +5951,8 @@ static void DrawConfigTab(const NyxPalette& p)
             ImGui::PushID(fn.c_str());
             ImGui::AlignTextToFramePadding();
             ImGui::TextUnformatted(fn.c_str());
-            ImGui::SameLine();
             float avail = ImGui::GetContentRegionAvail().x;
-            float delW = 56.f, loadW = 64.f;
+            float delW = 40.f, loadW = 46.f;
             ImGui::SetCursorPosX(ImGui::GetCursorPosX() + avail - delW - ImGui::GetStyle().ItemSpacing.x - loadW - ImGui::GetStyle().ItemSpacing.x);
             const auto pth = config::Directory() / fn;
             if (NyxButton("Load", { loadW, 22.f }))
@@ -6070,28 +5983,74 @@ static void DrawConfigTab(const NyxPalette& p)
             ImGui::TextUnformatted(s_msg);
             ImGui::PopStyleColor();
         }
+        ImGui::Spacing();
     }
 
-    NyxSection("STATUS", &p);
-    ImGui::TextDisabled("PID %lu   placeId %llu   gameId %llu", g_mem.pid,
-                        (unsigned long long)g_lastPlaceId, (unsigned long long)g_lastGameId);
-    ImGui::TextDisabled("Offsets: %s",
-        offsets::Ready() ? offsets::ClientVersion().c_str() : "fetching...");
-    ImGui::TextDisabled("BedWars: %s",
-        g_isBedWars == 1 ? "yes" : (g_isBedWars == 0 ? "NO" : "unknown"));
-    ImGui::TextDisabled("Players cached: %zu   ESP targets: %zu", g_cache.size(), g_players.size());
-    ImGui::TextDisabled("NYX v%s  |  ImGui %s", NYX_VERSION, IMGUI_VERSION);
+    if (NyxModuleRow("Keybinds", nullptr, p))
+    {
+        if (NyxKeyRow("Aimbot", "binds_aim", &g_cfg.aimbotKey, VkName, p)) config::Save();
+        NyxCombo("Aimbot mode##binds_aimmode", &g_cfg.aimbotMode, kActModes, 3);
+        if (NyxKeyRow("Killaura", "binds_ka", &g_cfg.killauraKey, VkName, p)) config::Save();
+        NyxCombo("Killaura mode##binds_kamode", &g_cfg.killauraMode, kActModes, 3);
+        if (NyxKeyRow("Hitbox", "binds_hbx", &g_cfg.hitboxKey, VkName, p)) config::Save();
+        NyxCombo("Hitbox mode##binds_hbxmode", &g_cfg.hitboxMode, kActModes, 3);
+        if (NyxKeyRow("Fly", "binds_fly", &g_cfg.flyKey, VkName, p)) config::Save();
+        if (NyxKeyRow("Spin", "binds_spin", &g_cfg.spinKey, VkName, p)) config::Save();
+        if (NyxKeyRow("Noclip", "binds_nc", &g_cfg.noclipKey, VkName, p)) config::Save();
+        if (NyxKeyRow("Inf jump", "binds_ij", &g_cfg.infJumpKey, VkName, p)) config::Save();
+        if (NyxKeyRow("Float", "binds_fl", &g_cfg.floatKey, VkName, p)) config::Save();
+        if (NyxKeyRow("High TP", "binds_htp", &g_cfg.highTpKey, VkName, p)) config::Save();
+        if (NyxKeyRow("Mass TP", "binds_mtp", &g_cfg.massTpKey, VkName, p)) config::Save();
+        if (NyxKeyRow("Freecam", "binds_fc", &g_cfg.mxFreecamKey, VkName, p)) config::Save();
+        if (NyxKeyRow("Menu key", "binds_menu", &g_cfg.menuKey, VkName, p)) config::Save();
+        ImGui::TextDisabled("Click a bind, then press a key. Esc cancels, Del clears.");
 
-    NyxSection("DANGER ZONE", &p);
+        const struct { const char* name; int vk; } binds[] = {
+            { "Aimbot", g_cfg.aimbotKey }, { "Killaura", g_cfg.killauraKey },
+            { "Hitbox", g_cfg.hitboxKey }, { "Fly", g_cfg.flyKey },
+            { "Spin", g_cfg.spinKey }, { "Menu", g_cfg.menuKey },
+            { "Noclip", g_cfg.noclipKey }, { "InfJump", g_cfg.infJumpKey },
+            { "Float", g_cfg.floatKey }, { "HighTP", g_cfg.highTpKey },
+            { "MassTP", g_cfg.massTpKey }, { "Freecam", g_cfg.mxFreecamKey },
+        };
+        for (int i = 0; i < 12; ++i)
+        {
+            if (binds[i].vk == 0) continue;
+            for (int j = i + 1; j < 12; ++j)
+            {
+                if (binds[j].vk == binds[i].vk)
+                {
+                    ImGui::PushStyleColor(ImGuiCol_Text, p.red);
+                    ImGui::Text("%s and %s share key [%s]", binds[i].name, binds[j].name, VkName(binds[i].vk));
+                    ImGui::PopStyleColor();
+                }
+            }
+        }
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("Status", nullptr, p))
+    {
+        ImGui::TextDisabled("PID %lu   placeId %llu   gameId %llu", g_mem.pid,
+                            (unsigned long long)g_lastPlaceId, (unsigned long long)g_lastGameId);
+        ImGui::TextDisabled("Offsets: %s",
+            offsets::Ready() ? offsets::ClientVersion().c_str() : "fetching...");
+        ImGui::TextDisabled("BedWars: %s",
+            g_isBedWars == 1 ? "yes" : (g_isBedWars == 0 ? "NO" : "unknown"));
+        ImGui::TextDisabled("Players cached: %zu   ESP targets: %zu", g_cache.size(), g_players.size());
+        ImGui::TextDisabled("NYX v%s  |  ImGui %s", NYX_VERSION, IMGUI_VERSION);
+        ImGui::Spacing();
+    }
+
+    if (NyxModuleRow("Danger zone", nullptr, p))
     {
         static bool s_armedReset = false;
         static bool s_armedDestroy = false;
-        float avail = ImGui::GetContentRegionAvail().x;
-        float half = (avail - ImGui::GetStyle().ItemSpacing.x) * 0.5f;
+        static bool s_armedKill = false;
         if (NyxButton(s_armedReset ? "Click again to reset" : "Reset settings",
-                      { half, 28.f }, s_armedReset, &p))
+                      { 0.f, 26.f }, s_armedReset, &p))
         {
-            if (!s_armedReset) { s_armedReset = true; s_armedDestroy = false; }
+            if (!s_armedReset) { s_armedReset = true; s_armedDestroy = false; s_armedKill = false; }
             else
             {
                 bool vis = g_cfg.menuVisible;
@@ -6103,287 +6062,254 @@ static void DrawConfigTab(const NyxPalette& p)
                 setMsg("Settings reset to defaults", false);
             }
         }
-        ImGui::SameLine();
         if (NyxButton(s_armedDestroy ? "Click again to unload" : "Destroy / Unload",
-                      { half, 28.f }, true, &p))
+                      { 0.f, 26.f }, true, &p))
         {
-            if (!s_armedDestroy) { s_armedDestroy = true; s_armedReset = false; }
+            if (!s_armedDestroy) { s_armedDestroy = true; s_armedReset = false; s_armedKill = false; }
             else g_running = false;
         }
+        if (NyxButton(s_armedKill ? "Click again to kill Roblox" : "Kill Roblox",
+                      { 0.f, 26.f }, true, &p))
+        {
+            if (!s_armedKill) { s_armedKill = true; s_armedReset = false; s_armedDestroy = false; }
+            else
+            {
+                s_armedKill = false;
+                if (g_mem.pid)
+                {
+                    HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, g_mem.pid);
+                    if (h)
+                    {
+                        TerminateProcess(h, 0);
+                        CloseHandle(h);
+                        Notify("roblox terminated");
+                    }
+                }
+            }
+        }
+        ImGui::Spacing();
     }
 }
 
-static void DrawMenu(const NyxPalette& p)
+// ------------------------------------------------------------------- dock --
+static void CatContent(int i, const NyxPalette& p)
 {
-    static nyx::ui::Fade fade;
-    const bool open = g_cfg.menuVisible;
-    const float alpha = fade.Step(open, g_cfg.uiAnimations && g_cfg.uiFade, ImGui::GetIO().DeltaTime);
-    if (alpha <= 0.f) return;
-    if (open) s_changes.OnOpen();
-
-    ImGuiWindowFlags wf = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse;
-    if (!open) wf |= ImGuiWindowFlags_NoInputs;
-    const float lh = ImGui::GetTextLineHeight();
-    const float titleH = lh + 22.f; // single-line vape header strip
-
-    // Size once per launch, clamped to the screen. v52's fixed 880x680 with
-    // a 700x500 minimum could exceed small-scaled displays and slice the
-    // right/bottom edges (letters cropped at the border).
-    static bool s_placed = false;
-    float maxW = std::max(320.f, (float)g_width - 24.f);
-    float maxH = std::max(320.f, (float)g_height - 24.f);
-    float menuW = std::min(std::min(920.f, (float)g_width * 0.66f), maxW);
-    float menuH = std::min(std::min(700.f, (float)g_height * 0.84f), maxH);
-    menuW = std::max(menuW, std::min(720.f * g_cfg.uiScale, maxW));
-    menuH = std::max(menuH, std::min(540.f * g_cfg.uiScale, maxH));
-    if (!s_placed)
+    switch (i)
     {
-        s_placed = true;
-        ImGui::SetNextWindowSize({ menuW, menuH }, ImGuiCond_Always);
-        ImGui::SetNextWindowPos(
-            { (g_width - menuW) * 0.5f, std::max(12.f, (g_height - menuH) * 0.5f) },
-            ImGuiCond_Always);
+    case 0: CatCombat(p); break;
+    case 1: CatBlatant(p); break;
+    case 2: CatRender(p); break;
+    case 3: CatWorld(p); break;
+    case 4: CatUtility(p); break;
+    case 5: CatPlayers(p); break;
+    case 6: CatSettings(p); break;
     }
-    ImGui::SetNextWindowSizeConstraints(
-        { std::min(720.f * g_cfg.uiScale, maxW), std::min(540.f * g_cfg.uiScale, maxH) },
-        { maxW, maxH });
+}
+
+static void DrawMinDock(const NyxPalette& p)
+{
+    const float lh = ImGui::GetTextLineHeight();
+    static bool s_dockPosed = false;
+    if (!s_dockPosed)
+    {
+        s_dockPosed = true;
+        ImGui::SetNextWindowPos({ 10.f, 60.f }, ImGuiCond_Always);
+    }
+    ImGui::SetNextWindowSizeConstraints({ 148.f, 0.f }, { 148.f, (float)g_height - 20.f });
     ImGui::SetNextWindowBgAlpha(g_cfg.uiOpacity);
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { 0.f, 0.f });
-    ImGui::Begin("##nyx_menu", nullptr, wf);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { 8.f, 8.f });
+    ImGuiWindowFlags wf = ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
+                          ImGuiWindowFlags_AlwaysAutoResize;
+    ImGui::Begin("##nyx_dock", nullptr, wf);
     ImGui::PopStyleVar();
-    auto* menuWindow = ImGui::GetCurrentWindow();
-    ImGui::PushStyleVar(ImGuiStyleVar_DisabledAlpha, 1.f);
-    ImGui::BeginDisabled(!open);
-    ImGui::PopStyleVar();
-
     ImVec2 wp = ImGui::GetWindowPos();
-    float ww = ImGui::GetWindowWidth();
-    float wh = ImGui::GetWindowHeight();
     ImDrawList* dl = ImGui::GetWindowDrawList();
-    ImU32 acc = ImGui::ColorConvertFloat4ToU32(p.accent);
-    ImU32 brd = ImGui::ColorConvertFloat4ToU32(p.border);
-    ImU32 txt = ImGui::ColorConvertFloat4ToU32(p.text);
-    ImU32 dim = ImGui::ColorConvertFloat4ToU32(p.textDim);
-    const float footH = lh + 14.f;
 
-    dl->AddRectFilled({ wp.x + 5.f, wp.y + 7.f }, { wp.x + ww + 5.f, wp.y + wh + 7.f },
-                      IM_COL32(0, 0, 0, 70), 12.f);
-
-    // ── vapev4 chrome: no title bar - the whole frame drags by its header
-    // strip; left rail holds categories (vape's main window), right pane is
-    // the open category window (module card list).
+    // drag zone: the title strip
     {
         ImGui::SetCursorScreenPos(wp);
-        ImGui::InvisibleButton("##hdrdrag", { ww, titleH });
+        ImGui::InvisibleButton("##dockdrag", { 148.f, lh + 8.f });
         if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left))
         {
             ImVec2 d = ImGui::GetIO().MouseDelta;
             ImGui::SetWindowPos({ wp.x + d.x, wp.y + d.y });
         }
+        ImGui::SetCursorScreenPos({ wp.x + 2.f, wp.y + 4.f });
     }
 
-    // header strip: vape logo wordmark + v4 tag, streamproof pill + close
+    // title row: brand + settings gear
     {
-        float tx = wp.x + 14.f;
         if (g_nyxFontBold) ImGui::PushFont(g_nyxFontBold);
-        dl->AddText({ tx, wp.y + 11.f }, txt, "nyx");
-        float brandW = ImGui::CalcTextSize("nyx").x;
+        ImGui::TextUnformatted("Nyx External");
         if (g_nyxFontBold) ImGui::PopFont();
-        {
-            const char* v4 = "v4";
-            ImVec2 psz = ImGui::CalcTextSize(v4);
-            float bw = psz.x + 10.f, bh = psz.y + 3.f;
-            float bx = tx + brandW + 6.f, by = wp.y + 11.f + (lh - bh) * 0.5f;
-            dl->AddRectFilled({ bx, by }, { bx + bw, by + bh }, acc, 4.f);
-            dl->AddText({ bx + 5.f, by + 1.5f },
-                        ImGui::ColorConvertFloat4ToU32({ p.bg.x, p.bg.y, p.bg.z, 1.f }), v4);
-        }
-
-        const char* spTxt = g_cfg.streamproof ? "STREAMPROOF" : "LIVE";
-        ImU32 spCol = g_cfg.streamproof
-            ? ImGui::ColorConvertFloat4ToU32(p.yellow)
-            : ImGui::ColorConvertFloat4ToU32(p.green);
-        ImVec2 spSz = ImGui::CalcTextSize(spTxt);
-        float pillW = spSz.x + 18.f, pillH = lh + 6.f;
-        float pillX = wp.x + ww - 34.f - pillW, pillY = wp.y + (titleH - pillH) * 0.5f;
-        dl->AddRect({ pillX, pillY }, { pillX + pillW, pillY + pillH }, spCol, 9.f, 0, 1.f);
-        dl->AddText({ pillX + 9.f, pillY + (pillH - lh) * 0.5f }, spCol, spTxt);
-        ImGui::SetCursorScreenPos({ pillX, pillY });
+        ImGui::SameLine();
+        ImGui::SetCursorPosX(148.f - 24.f);
+        bool gearSel = s_catOpen[kNumCats - 1];
         ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0, 0, 0, 0));
-        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0, 0, 0, 0));
-        if (ImGui::InvisibleButton("##strmpill", { pillW, pillH }))
-        {
-            g_cfg.streamproof = !g_cfg.streamproof;
-            g_overlay.ApplyStreamproof();
-            config::Save();
-        }
-        ImGui::PopStyleColor(3);
-
-        ImGui::SetCursorScreenPos({ wp.x + ww - 28.f, wp.y + (titleH - 18.f) * 0.5f });
-        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
-        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.85f, 0.2f, 0.2f, 0.9f));
-        if (ImGui::SmallButton("X"))
-            g_overlay.SetMenuVisible(false);
+        ImGui::PushStyleColor(ImGuiCol_Text, gearSel
+            ? p.text : ImVec4(p.textDim.x, p.textDim.y, p.textDim.z, 1.f));
+        if (ImGui::SmallButton("*##gear"))
+            s_catOpen[kNumCats - 1] = !s_catOpen[kNumCats - 1];
         ImGui::PopStyleColor(2);
     }
 
-    // ── left rail: vapev4 'main window' - category buttons + search ──
-    // Every tab function is preserved - several categories host two sections
-    // (vape does the same: category windows hold many modules).
-    static int s_tab = 0;
-    static const char* kTabs[] = { "Combat", "Blatant", "Render", "Utility", "World",
-                                   "Friends", "Minigames", "Settings" };
-    constexpr int kNumTabs = 8;
-    const float railW = std::min(210.f, std::max(170.f, ww * 0.24f));
-    const float contentX = railW;
-    const float contentTop = titleH;
-
-    // rail background = vape 'main window' Dark(Main,0.02)
-    dl->AddRectFilled({ wp.x, wp.y + titleH }, { wp.x + railW, wp.y + wh - footH },
-                      ImGui::ColorConvertFloat4ToU32(p.bg2), 0.f);
-    dl->AddLine({ wp.x + railW, wp.y + titleH }, { wp.x + railW, wp.y + wh - footH },
-                IM_COL32(255, 255, 255, 18), 1.f);
-    dl->AddLine({ wp.x, wp.y + titleH }, { wp.x + ww, wp.y + titleH },
-                IM_COL32(255, 255, 255, 18), 1.f);
-
-    // search box at the top of the rail (vape main window search)
+    // search
     {
-        ImGui::SetCursorScreenPos({ wp.x + 10.f, wp.y + titleH + 8.f });
-        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, { 8.f, 5.f });
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, { 6.f, 4.f });
         ImGui::PushStyleColor(ImGuiCol_FrameBg, { 0.f, 0.f, 0.f, 0.35f });
-        ImGui::SetNextItemWidth(railW - 20.f);
+        ImGui::SetNextItemWidth(-1.f);
         if (ImGui::InputTextWithHint("##search", "Search...", g_nyxSearch, sizeof(g_nyxSearch)))
             s_changes.Dismiss();
         ImGui::PopStyleColor();
         ImGui::PopStyleVar();
     }
 
-    // category buttons: vape rows - icon square + name; open = Light bg + green edge
+    // category rows: icon square + name; an open window shows an accent edge
+    const ImU32 catCols[kNumCats] = {
+        IM_COL32(0xE8, 0x5D, 0x75, 255),   // Combat   (red)
+        IM_COL32(0xE8, 0x8A, 0x3A, 255),   // Blatant  (orange)
+        IM_COL32(0x4F, 0xA8, 0xE8, 255),   // Render   (blue)
+        IM_COL32(0x9A, 0x6D, 0xE8, 255),   // World    (purple)
+        IM_COL32(0x8A, 0xC3, 0x5A, 255),   // Utility  (lime)
+        IM_COL32(0xE8, 0xC4, 0x4F, 255),   // Players  (gold)
+        IM_COL32(0xB8, 0xB8, 0xB8, 255),   // Settings (grey)
+    };
+    const float catH = lh + 10.f;
+    for (int i = 0; i < kNumCats; ++i)
     {
-        float cy = wp.y + titleH + 38.f;
-        const ImU32 catCols[] = {
-            IM_COL32(0xE8, 0x5D, 0x75, 255),   // Combat   (red)
-            IM_COL32(0xE8, 0x8A, 0x3A, 255),   // Blatant  (orange)
-            IM_COL32(0x4F, 0xA8, 0xE8, 255),   // Render   (blue)
-            IM_COL32(0x8A, 0xC3, 0x5A, 255),   // Utility  (lime)
-            IM_COL32(0x9A, 0x6D, 0xE8, 255),   // World    (purple)
-            IM_COL32(0xE8, 0xC4, 0x4F, 255),   // Friends  (gold)
-            IM_COL32(0x5A, 0xC8, 0xC0, 255),   // Profiles (teal)
-            IM_COL32(0xB8, 0xB8, 0xB8, 255),   // Settings (grey)
-        };
-        const float catH = lh + 14.f;
-        for (int i = 0; i < kNumTabs; ++i)
+        ImVec2 bp = ImGui::GetCursorScreenPos();
+        ImVec2 bsz{ 132.f, catH };
+        char id[32]; std::snprintf(id, sizeof(id), "##cat%d", i);
+        bool clicked = ImGui::InvisibleButton(id, bsz);
+        bool hov = ImGui::IsItemHovered();
+        if (clicked) { s_changes.Dismiss(); s_catOpen[i] = !s_catOpen[i]; }
+
+        if (s_catOpen[i])
         {
-            bool sel = (!s_changes.visible && s_tab == i);
-            ImVec2 bp{ wp.x + 8.f, cy };
-            ImVec2 bsz{ railW - 16.f, catH };
-            ImGui::SetCursorScreenPos(bp);
-            char id[32]; std::snprintf(id, sizeof(id), "##cat%d", i);
-            bool clicked = ImGui::InvisibleButton(id, bsz);
-            bool hov = ImGui::IsItemHovered();
-            if (clicked) { s_changes.Dismiss(); s_tab = i; }
-
-            if (sel)
-            {
-                dl->AddRectFilled(bp, { bp.x + bsz.x, bp.y + bsz.y },
-                    ImGui::ColorConvertFloat4ToU32(p.bg3), 4.f);
-                dl->AddRectFilled(bp, { bp.x + 3.f, bp.y + bsz.y },
-                    acc, 0.f);
-            }
-            else if (hov)
-            {
-                dl->AddRectFilled(bp, { bp.x + bsz.x, bp.y + bsz.y },
-                    ImGui::ColorConvertFloat4ToU32(p.headerHov), 4.f);
-            }
-            // icon square (vape category icon), rounded
-            float isz = lh - 2.f;
-            float iy = bp.y + (bsz.y - isz) * 0.5f;
-            dl->AddRectFilled({ bp.x + 10.f, iy }, { bp.x + 10.f + isz, iy + isz },
-                catCols[i], 3.f);
-            ImU32 nameC = sel ? ImGui::ColorConvertFloat4ToU32(p.text)
-                              : ImGui::ColorConvertFloat4ToU32(p.textDim);
-            if (hov && !sel) nameC = ImGui::ColorConvertFloat4ToU32(p.text);
-            dl->AddText({ bp.x + 10.f + isz + 9.f, bp.y + (bsz.y - lh) * 0.5f }, nameC, kTabs[i]);
-            cy += catH + 2.f;
+            dl->AddRectFilled(bp, { bp.x + bsz.x, bp.y + bsz.y },
+                IM_COL32(255, 255, 255, 14), 3.f);
+            dl->AddRectFilled(bp, { bp.x + 2.5f, bp.y + bsz.y }, MinRowOn(), 0.f);
         }
+        else if (hov)
+        {
+            dl->AddRectFilled(bp, { bp.x + bsz.x, bp.y + bsz.y },
+                IM_COL32(255, 255, 255, 10), 3.f);
+        }
+        float isz = lh - 2.f;
+        float iy = bp.y + (bsz.y - isz) * 0.5f;
+        dl->AddRectFilled({ bp.x + 4.f, iy }, { bp.x + 4.f + isz, iy + isz }, catCols[i], 3.f);
+        ImU32 nameC = ImGui::ColorConvertFloat4ToU32(
+            s_catOpen[i] || hov ? p.text : p.textDim);
+        dl->AddText({ bp.x + 4.f + isz + 7.f, bp.y + (bsz.y - lh) * 0.5f }, nameC, kCats[i]);
+        ImGui::Dummy({ bsz.x, 1.f });
     }
 
-    // ── content pane: the open category window's module list ──
-    ImGui::SetCursorScreenPos({ wp.x + contentX + 10.f, wp.y + contentTop + 8.f });
-    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { 12.f, 10.f });
-    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0, 0, 0, 0));
-    const bool showingChanges = s_changes.visible;
-    ImGui::BeginChild(showingChanges ? "##news" : "##content",
-        { ww - contentX - 20.f, wh - contentTop - footH - 16.f }, ImGuiChildFlags_AlwaysUseWindowPadding);
-    ImGui::PopStyleColor();
-    if (showingChanges) s_changes.Draw(p, g_nyxFontBold);
-    bool searching = NyxSearchActive();
-    auto runTab2 = [&](void (*a)(const NyxPalette&), void (*b)(const NyxPalette&)) {
-        if (showingChanges) return;
-        a(p); if (b) { ImGui::Dummy({ 0.f, 6.f }); b(p); }
-    };
-    auto runCat = [&](int idx, void (*a)(const NyxPalette&), void (*b)(const NyxPalette&) = nullptr) {
-        if (s_tab == idx) runTab2(a, b);
-    };
-    auto runSearch = [&](const char* title, void (*fn)(const NyxPalette&)) {
-        if (showingChanges) return;
-        NyxSection(title, &p);
-        fn(p);
-        ImGui::Dummy({ 0.f, 10.f });
-    };
-    if (searching)
+    // footer: attach status (min.exe status language)
+    ImGui::Spacing();
     {
-        runSearch("AIMBOT", DrawAimbotTab);
-        runSearch("KILLAURA", DrawHitboxTab);
-        runSearch("VISUALS", DrawVisualsTab);
-        runSearch("CROSSHAIR", DrawCrosshairTab);
-        runSearch("MOVEMENT", DrawMovementTab);
-        runSearch("EXPLOITS", DrawExploitsTab);
-        runSearch("PLAYERS", DrawPlayersTab);
-        runSearch("GAME", DrawGameTab);
-        runSearch("MINEXE", DrawMinexeTab);
-        runSearch("KEYBINDS", DrawKeybindsTab);
-        runSearch("CONFIG", DrawConfigTab);
-    }
-    else
-    {
-        runCat(0, DrawAimbotTab);                        // Combat: aimbot + killaura
-        runCat(1, DrawHitboxTab);                        // Blatant: hitbox + hitfix
-        runCat(2, DrawVisualsTab, DrawCrosshairTab);     // Render: esp + crosshair
-        runCat(3, DrawMovementTab);                      // Utility: movement
-        runCat(4, DrawExploitsTab, DrawGameTab);         // World: exploits + game
-        runCat(5, DrawPlayersTab);                       // Friends: players/whitelist
-        runCat(6, DrawMinexeTab);                        // Minigames: minexe/meta
-        runCat(7, DrawConfigTab, DrawKeybindsTab);       // Settings: config + binds
-    }
-    ImGui::EndChild();
-    ImGui::PopStyleVar(); // content WindowPadding
-
-    // status footer (min.exe status language)
-    {
-        float fy = wp.y + wh - footH + 5.f;
         const char* state;
         bool ok;
-        if (!g_mem.IsAttached())          { state = "Waiting for Roblox...";      ok = false; }
+        if (!g_mem.IsAttached())          { state = "Waiting for Roblox...";       ok = false; }
         else if (!g_mem.Alive())          { state = "Roblox closed -- reattach..."; ok = false; }
         else if (!sdk::Get().dataModel)   { state = "Attached - waiting for game";  ok = false; }
         else                              { state = "Attached.";                    ok = true;  }
         ImU32 dot = ImGui::ColorConvertFloat4ToU32(ok ? p.green : p.red);
-        dl->AddCircleFilled({ wp.x + 20.f, fy + lh * 0.5f }, 4.f, dot);
-        dl->AddText({ wp.x + 30.f, fy }, dim, state);
-        char st[160];
-        std::snprintf(st, sizeof(st), "%.0f FPS   |   BedWars: %s   |   %s",
-            ImGui::GetIO().Framerate,
-            g_isBedWars == 1 ? "yes" : (g_isBedWars == 0 ? "no" : "unknown"),
+        ImVec2 fp = ImGui::GetCursorScreenPos();
+        dl->AddCircleFilled({ fp.x + 6.f, fp.y + lh * 0.5f }, 3.5f, dot);
+        dl->AddText({ fp.x + 14.f, fp.y },
+                    ImGui::ColorConvertFloat4ToU32(p.textDim), state);
+        ImGui::Dummy({ 0.f, lh + 2.f });
+        ImGui::TextDisabled("%.0f FPS | %s", ImGui::GetIO().Framerate,
             offsets::Ready() ? offsets::ClientVersion().c_str() : "offsets: fetching");
-        float stw = ImGui::CalcTextSize(st).x;
-        dl->AddText({ wp.x + ww - 16.f - stw, fy }, dim, st);
+    }
+    ImGui::End();
+}
+
+// ------------------------------------------------------------------- menu --
+static void DrawMenu(const NyxPalette& p)
+{
+    static nyx::ui::Fade fade;
+    const bool open = g_cfg.menuVisible;
+    const float alpha = fade.Step(open, g_cfg.uiAnimations && g_cfg.uiFade, ImGui::GetIO().DeltaTime);
+    static float s_lastLogA = -1.f;
+    if ((alpha > 0.f) != (s_lastLogA > 0.f) || (open && s_lastLogA < 0.f))
+        Log("[nyx] menu draw open=%d alpha=%.3f", (int)open, alpha);
+    s_lastLogA = alpha;
+    if (alpha <= 0.f) return;
+    if (open) s_changes.OnOpen();
+
+    const bool searching = NyxSearchActive();
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+    if (!open) ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
+
+    DrawMinDock(p);
+
+    const float lh = ImGui::GetTextLineHeight();
+    const float headH = lh + 10.f;
+    for (int i = 0; i < kNumCats; ++i)
+    {
+        if (!s_catOpen[i] && !searching) continue;
+        if (!s_catPosed[i])
+        {
+            s_catPosed[i] = true;
+            ImGui::SetNextWindowPos({ 168.f + i * 192.f, 84.f }, ImGuiCond_Always);
+        }
+        ImGui::SetNextWindowSizeConstraints({ 182.f, headH },
+            { 250.f, (float)g_height - 24.f });
+        ImGui::SetNextWindowBgAlpha(g_cfg.uiOpacity);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, { 4.f, 4.f });
+        char wname[64];
+        std::snprintf(wname, sizeof(wname), "##nyxcat_%s", kCats[i]);
+        ImGui::Begin(wname, nullptr,
+            ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoCollapse |
+            ImGuiWindowFlags_AlwaysAutoResize |
+            (open ? 0 : ImGuiWindowFlags_NoInputs));
+        ImGui::PopStyleVar();
+        ImVec2 wp = ImGui::GetWindowPos();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+
+        // header: drag strip + colored icon square + name + close X
+        {
+            ImGui::SetCursorScreenPos(wp);
+            ImGui::InvisibleButton("##catdrag", { 182.f, headH });
+            bool hov = ImGui::IsItemHovered();
+            if (ImGui::IsItemActive() && ImGui::IsMouseDragging(ImGuiMouseButton_Left))
+            {
+                ImVec2 d = ImGui::GetIO().MouseDelta;
+                ImGui::SetWindowPos({ wp.x + d.x, wp.y + d.y });
+            }
+            const ImU32 catCols[kNumCats] = {
+                IM_COL32(0xE8, 0x5D, 0x75, 255), IM_COL32(0xE8, 0x8A, 0x3A, 255),
+                IM_COL32(0x4F, 0xA8, 0xE8, 255), IM_COL32(0x9A, 0x6D, 0xE8, 255),
+                IM_COL32(0x8A, 0xC3, 0x5A, 255), IM_COL32(0xE8, 0xC4, 0x4F, 255),
+                IM_COL32(0xB8, 0xB8, 0xB8, 255),
+            };
+            float isz = lh - 2.f;
+            float iy = wp.y + 4.f + (headH - 8.f - isz) * 0.5f;
+            dl->AddRectFilled({ wp.x + 6.f, iy }, { wp.x + 6.f + isz, iy + isz },
+                              catCols[i], 3.f);
+            ImU32 tc = ImGui::ColorConvertFloat4ToU32(hov ? p.text : p.textDim);
+            if (g_nyxFontBold) ImGui::PushFont(g_nyxFontBold);
+            dl->AddText({ wp.x + 6.f + isz + 7.f, wp.y + 4.f + (headH - 8.f - lh) * 0.5f },
+                        tc, kCats[i]);
+            if (g_nyxFontBold) ImGui::PopFont();
+            ImGui::SetCursorScreenPos({ wp.x + 158.f, wp.y + 5.f });
+            ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0, 0, 0, 0));
+            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.62f, 0.62f, 0.66f, 1.f));
+            if (ImGui::SmallButton("x##catx")) s_catOpen[i] = false;
+            ImGui::PopStyleColor(2);
+            dl->AddLine({ wp.x + 4.f, wp.y + headH }, { wp.x + 182.f, wp.y + headH },
+                        IM_COL32(255, 255, 255, 18), 1.f);
+            ImGui::SetCursorScreenPos({ wp.x + 4.f, wp.y + headH + 2.f });
+        }
+
+        std::snprintf(g_nyxSection, sizeof(g_nyxSection), "%s", kCats[i]);
+        CatContent(i, p);
+        ImGui::End();
     }
 
-    ImGui::EndDisabled();
-    ImGui::End();
-    nyx::ui::FadeWindow(menuWindow, alpha);
+    if (!open) ImGui::PopItemFlag();
+    ImGui::PopStyleVar();
 }
 
 // ------------------------------------------------------------- dx11 host --
@@ -6490,6 +6416,7 @@ void Overlay::SetMenuVisible(bool visible)
         g_cfg.menuVisible = visible;
     else
         Log("[nyx] menu input change failed (error %lu)", GetLastError());
+    Log("[nyx] SetMenuVisible -> %d", (int)g_cfg.menuVisible);
 }
 
 void Overlay::Run()
@@ -6892,7 +6819,16 @@ void Overlay::Run()
         ctx->OMSetRenderTargets(1, &rtv, nullptr);
         ctx->ClearRenderTargetView(rtv, clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
-        swapChain->Present(g_cfg.vsync ? 1 : 0, 0);
+        HRESULT phr = swapChain->Present(g_cfg.vsync ? 1 : 0, 0);
+        static DWORD s_lastPhrLog = 0;
+        if ((FAILED(phr) || !ImGui::GetDrawData() || ImGui::GetDrawData()->TotalVtxCount == 0) &&
+            GetTickCount() - s_lastPhrLog > 2000)
+        {
+            s_lastPhrLog = GetTickCount();
+            auto* dd = ImGui::GetDrawData();
+            Log("[nyx] present hr=0x%lx drawdata=%p vtx=%d cmd=%d", (unsigned long)phr,
+                (void*)dd, dd ? dd->TotalVtxCount : -1, dd ? dd->CmdListsCount : -1);
+        }
 
         // minexe 'Overlay FPS': cap while the menu is closed; 'Menu at
         // refresh rate' leaves it uncapped while the menu is open
