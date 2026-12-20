@@ -57,6 +57,10 @@ namespace sdk
     bool Resolve();          // call after attach + offsets fetch
     const World& Get();
     std::vector<Instance> GetPlayers();
+    // diagnostics: raw fake-datamodel value + how far the last Resolve got
+    // (0 none, 1 fdm read, 2 dm, 3 ws/pl, 4 lp, 5 full)
+    uintptr_t LastFdm();
+    int ResolveStage();
     HWND RobloxWindow();     // PID-based, cached; title is the game name
 
     // Snapshot of the camera + Roblox client rect. Build once per ESP frame,

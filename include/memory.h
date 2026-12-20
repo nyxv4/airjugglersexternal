@@ -16,6 +16,11 @@ public:
     bool Attach(const wchar_t* processName);
     void Detach();
     bool IsAttached() const { return hProcess != nullptr; }
+    // STILL_ACTIVE while the attached process lives - false on a zombie so the
+    // caller can detach and re-pick instead of reading a dead process forever
+    bool Alive() const;
+    // explains the last Attach failure for status/log output
+    const char* AttachDiag() const { return diag; }
 
     template <typename T>
     T Read(uintptr_t address) const
@@ -46,6 +51,9 @@ public:
 
     // Roblox string layout: std::string-like; if capacity >= 16 the chars live at *address
     std::string ReadRobloxString(uintptr_t address) const;
+
+private:
+    const char* diag = "not attempted";
 };
 
 extern Memory g_mem;

@@ -60,6 +60,7 @@ Overlay g_overlay;
 ImFont* g_nyxFontBold = nullptr; // segoeuib, set in Create() (declared in ui_widgets.h)
 static std::atomic<bool> g_running{ true };
 static int g_width = 0, g_height = 0;
+static DWORD g_resolveFailSince = 0; // attach ok but Resolve keeps failing
 
 // ------------------------------------------------------------------ log ---
 static void Log(const char* fmt, ...)
@@ -2561,20 +2562,36 @@ static void FaceLocalToward(const Vec3& target)
 // CatVape additionally firetouchinterests every part inside 'Attack range',
 // which an external can't do, so the nearest in-range candidate gets the
 // aim snap before the click (killauraAutoAim).
+// minexe-parity telemetry: 'why' string explains the current pause reason,
+// click timestamps feed the '[i] killaura: N sent, N clicks, delay X ms' line.
+static std::string g_kaWhy;
+static std::deque<DWORD> g_kaClicks;
+static uint64_t g_kaSent = 0;
+static float g_kaDelayMs = 0.f;
+
 static void RunKillaura()
 {
     g_killauraActive = false;
-    if (!g_cfg.killauraEnabled || !g_mem.IsAttached()) return;
-    if (!IsBedWars()) return;
-    if (LocalToolIsBow()) return;
-    if (g_cfg.kaLimitToItems && !LocalToolIsSword()) return;
-    if (g_cfg.kaRequireMouse && !key_down(VK_LBUTTON)) return;
+    if (!g_cfg.killauraEnabled || !g_mem.IsAttached()) { g_kaWhy.clear(); return; }
+    if (!IsBedWars()) { g_kaWhy = "not in BedWars"; return; }
+    if (LocalToolIsBow()) { g_kaWhy = "bow held"; return; }
+    if (g_cfg.kaLimitToItems && !LocalToolIsSword())
+    {
+        g_kaWhy = "held item has no sword stats (Limit to items)"; return;
+    }
+    if (g_cfg.kaRequireMouse && !key_down(VK_LBUTTON))
+    {
+        g_kaWhy = "hold left mouse (your setting)"; return;
+    }
 
     static bool toggled = false, wasDown = false;
-    if (!ActKey(g_cfg.killauraKey, g_cfg.killauraMode, toggled, wasDown)) return;
+    if (!ActKey(g_cfg.killauraKey, g_cfg.killauraMode, toggled, wasDown))
+    {
+        g_kaWhy = "paused: activate the bind"; return;
+    }
     g_killauraActive = true;
-    if (g_players.empty()) return;
-    if (g_cfg.aimbotKnockCheck && g_localKnocked) return;
+    if (g_players.empty()) { g_kaWhy = "no targets"; return; }
+    if (g_cfg.aimbotKnockCheck && g_localKnocked) { g_kaWhy = "you are knocked"; return; }
 
     Vec3 lpos = CachedLocalPos();
     Vec3 facing = LocalFacing();
@@ -2622,7 +2639,7 @@ static void RunKillaura()
             continue;
         cand[nCand++] = p;
     }
-    if (!nCand) return;
+    if (!nCand) { g_kaWhy = "no eligible target in swing range"; return; }
 
     // pick the engaged target by 'Target mode': Distance prefers the nearest
     // candidate inside attack range, Health prefers the lowest-hp one
@@ -2646,7 +2663,10 @@ static void RunKillaura()
     // 'Air hit chance' - % of ticks allowed through while the target is
     // airborne (vertical speed past a jump threshold)
     if (g_cfg.kaAirHitChance < 100.f && fabsf(best->headVel.y) > 30.f &&
-        Rand01() * 100.f >= g_cfg.kaAirHitChance) return;
+        Rand01() * 100.f >= g_cfg.kaAirHitChance)
+    {
+        g_kaWhy = "air hit chance skipped this hit"; return;
+    }
 
     if (g_cfg.kaFaceTarget) FaceLocalToward(best->rootWorld);
 
@@ -2676,20 +2696,30 @@ static void RunKillaura()
             float dt = std::clamp(g_frameDt, 0.001f, 0.05f);
             float f = 1.f - std::exp(-dt * 26.f);
             if (aimDist > 1.5f) AimMove(dx * f, dy * f);
-            if (aimDist > 28.f) return; // don't swing at air while travelling
+            if (aimDist > 28.f) { g_kaWhy = "travelling to target"; return; }
         }
     }
 
-    if (g_cfg.kaSwingMode == 2) return; // 'No swing' - aim only, never click
+    if (g_cfg.kaSwingMode == 2) { g_kaWhy = "aim only (No swing)"; return; }
 
     // click only when the nearest target is inside attack range
-    if (best->dist > g_cfg.kaAttackRange) return;
+    if (best->dist > g_cfg.kaAttackRange)
+    {
+        g_kaWhy = "target out of attack range"; return;
+    }
 
-    static DWORD nextClick = 0;
+    static DWORD nextClick = 0, lastClickAt = 0;
     DWORD now = GetTickCount();
-    if (now < nextClick) return;
+    if (now < nextClick) { g_kaWhy = "waiting for CPS"; return; }
     nextClick = now + CpsIntervalMs(g_cfg.kaCpsMin, g_cfg.kaCpsMax);
     mouse_click();
+
+    g_kaSent++;
+    if (lastClickAt) g_kaDelayMs = (float)(now - lastClickAt);
+    lastClickAt = now;
+    g_kaClicks.push_back(now);
+    while (!g_kaClicks.empty() && now - g_kaClicks.front() > 10000) g_kaClicks.pop_front();
+    g_kaWhy = "swinging at " + best->name;
 
     static DWORD lastLog = 0;
     if (now - lastLog > 3000)
@@ -4475,9 +4505,17 @@ static void DrawInfoBar(ImDrawList* dl)
     }
     int fps = g_frameDt > 1e-5f ? (int)(1.f / g_frameDt + 0.5f) : 0;
     DWORD sec = (now - bootAt) / 1000;
-    char buf[160];
-    std::snprintf(buf, sizeof(buf), "%d FPS   |   %02d:%02d:%02d   |   %s",
-        fps, (int)(sec / 3600), (int)((sec / 60) % 60), (int)(sec % 60),
+    // minexe status language - the user should never have to guess why
+    // nothing is happening
+    const char* status;
+    if (!g_mem.IsAttached())           status = "Waiting for Roblox...";
+    else if (!g_mem.Alive())           status = "Roblox closed -- waiting to reattach...";
+    else if (!sdk::Get().dataModel)    status = "Attached - waiting for game...";
+    else if (GameFocused() || g_cfg.menuVisible) status = "Attached.";
+    else                               status = "Paused: Roblox is not focused";
+    char buf[200];
+    std::snprintf(buf, sizeof(buf), "%s   |   %d FPS   |   %02d:%02d:%02d   |   %s",
+        status, fps, (int)(sec / 3600), (int)((sec / 60) % 60), (int)(sec % 60),
         who.empty() ? "roblox" : who.c_str());
     ImVec2 ts = ImGui::CalcTextSize(buf);
     float x = ((float)g_width - ts.x) * 0.5f, y = 8.f;
@@ -4707,6 +4745,12 @@ static void DrawAimbotTab(const NyxPalette& p)
     ImGui::Unindent(12.f);
     ImGui::TextDisabled("Snaps to the best target in range/FOV and clicks");
     ImGui::TextDisabled("only once the crosshair is actually on them.");
+    if (g_cfg.killauraEnabled)
+    {
+        ImGui::TextDisabled("[i] killaura: %llu sent, %d clicks (last 10s), delay %.0f ms",
+            (unsigned long long)g_kaSent, (int)g_kaClicks.size(), g_kaDelayMs);
+        if (!g_kaWhy.empty()) ImGui::TextDisabled("killaura: %s", g_kaWhy.c_str());
+    }
 
     NyxSection("TARGETING", &p);
     NyxToggle("Use FOV", &g_cfg.aimbotUseFov, p);
@@ -6176,11 +6220,16 @@ static void DrawMenu(const NyxPalette& p)
                 { wp.x + ww - 12.f, wp.y + wh - footH - 8.f }, brd, 8.f, 0, 1.f);
     {
         float fy = wp.y + wh - footH + 5.f;
-        bool att = g_mem.IsAttached();
-        ImU32 dot = att ? ImGui::ColorConvertFloat4ToU32(p.green)
-                        : ImGui::ColorConvertFloat4ToU32(p.red);
+        // minexe status language: attached-but-unresolved is not "Attached."
+        const char* state;
+        bool ok;
+        if (!g_mem.IsAttached())          { state = "Waiting for Roblox...";      ok = false; }
+        else if (!g_mem.Alive())          { state = "Roblox closed -- reattach..."; ok = false; }
+        else if (!sdk::Get().dataModel)   { state = "Attached - waiting for game";  ok = false; }
+        else                              { state = "Attached.";                    ok = true;  }
+        ImU32 dot = ImGui::ColorConvertFloat4ToU32(ok ? p.green : p.red);
         dl->AddCircleFilled({ wp.x + 20.f, fy + lh * 0.5f }, 4.f, dot);
-        dl->AddText({ wp.x + 30.f, fy }, dim, att ? "Attached" : "Detached");
+        dl->AddText({ wp.x + 30.f, fy }, dim, state);
         char st[160];
         std::snprintf(st, sizeof(st), "%.0f FPS   |   BedWars: %s   |   %s",
             ImGui::GetIO().Framerate,
@@ -6314,6 +6363,10 @@ void Overlay::Run()
             Log("[nyx] auto-loaded config '%s'", name.c_str());
         }
     }
+    // cold boot shows the menu instead of an invisible overlay - otherwise a
+    // fresh launch looks like the app opened but does nothing
+    SetMenuVisible(true);
+
     MSG msg;
     while (g_running)
     {
@@ -6399,6 +6452,7 @@ void Overlay::Run()
         if (!g_mem.IsAttached() && GetTickCount() - lastTry > 1000)
         {
             lastTry = GetTickCount();
+            g_resolveFailSince = 0;
             if (g_mem.Attach(L"RobloxPlayerBeta.exe") || g_mem.Attach(L"RobloxPlayer.exe"))
             {
                 Log("[nyx] attached pid=%lu base=0x%llx", g_mem.pid, (unsigned long long)g_mem.base);
@@ -6414,16 +6468,53 @@ void Overlay::Run()
                 if (!offsets::Ready()) offsets::Fetch();
                 bool r = sdk::Resolve();
                 auto& w = sdk::Get();
-                Log("[nyx] resolve=%d dm=0x%llx ws=0x%llx pl=0x%llx lp=0x%llx cam=0x%llx offsets=%s",
-                    (int)r, (unsigned long long)w.dataModel, (unsigned long long)w.workspace,
+                Log("[nyx] resolve=%d stage=%d fdm=0x%llx dm=0x%llx ws=0x%llx pl=0x%llx lp=0x%llx cam=0x%llx offsets=%s",
+                    (int)r, sdk::ResolveStage(), (unsigned long long)sdk::LastFdm(),
+                    (unsigned long long)w.dataModel, (unsigned long long)w.workspace,
                     (unsigned long long)w.players, (unsigned long long)w.localPlayer,
                     (unsigned long long)w.camera, offsets::ClientVersion().c_str());
             }
+            else Log("[nyx] attach attempt failed: %s", g_mem.AttachDiag());
         }
         else if (g_mem.IsAttached())
         {
+            // dead/zombie process: drop the handle so the next tick picks a
+            // live instance instead of reading zeros forever
+            if (!g_mem.Alive())
+            {
+                Log("[nyx] attached process exited - re-attaching");
+                g_mem.Detach();
+                continue;
+            }
+
             static DWORD lastResolve = 0;
-            if (GetTickCount() - lastResolve > 1500) { lastResolve = GetTickCount(); sdk::Resolve(); }
+            if (GetTickCount() - lastResolve > 1500)
+            {
+                lastResolve = GetTickCount();
+                if (sdk::Resolve())
+                {
+                    if (g_resolveFailSince)
+                    {
+                        g_resolveFailSince = 0;
+                        Log("[nyx] resolve recovered");
+                    }
+                }
+                else
+                {
+                    // the old failure mode: attached fine but every read is
+                    // null - say so instead of silently doing nothing
+                    if (!g_resolveFailSince) g_resolveFailSince = GetTickCount();
+                    else if (GetTickCount() - g_resolveFailSince > 10000)
+                    {
+                        g_resolveFailSince = GetTickCount(); // re-warn every 10s
+                        Log("[nyx] resolve still failing: stage=%d fdm=0x%llx (reads may be blocked or game still loading)",
+                            sdk::ResolveStage(), (unsigned long long)sdk::LastFdm());
+                        Notify(sdk::ResolveStage() <= 1
+                            ? "Attached but game reads are empty - still loading or blocked"
+                            : "Attached, datamodel incomplete - features limited");
+                    }
+                }
+            }
 
             // game detection: IsBedWars() refreshes g_lastPlaceId; a
             // change fires a notification and (optionally) auto-loads

@@ -28,9 +28,10 @@ int main() {
     // clamp checks: write out-of-range, expect clamp
     { std::ofstream f("cfgtest_bad.cfg"); f << "aimbot_fov=9999\naimbot_smooth_x=5\naimbot_speed=99\nui_scale=9\n"; }
     config::Load("cfgtest_bad.cfg");
-    chk("fov clamped <=360", g_cfg.aimbotFov <= 360.f);
+    // bounds follow the current menu slider ranges (fov 10-500px, speed 0.1-5x)
+    chk("fov clamped <=500", g_cfg.aimbotFov <= 500.f);
     chk("smooth_x clamped <=1", g_cfg.aimbotSmoothX <= 1.f);
-    chk("speed clamped <=3", g_cfg.aimbotSpeed <= 3.f);
+    chk("speed clamped <=5", g_cfg.aimbotSpeed <= 5.f);
     chk("ui_scale clamped <=1.6", g_cfg.uiScale <= 1.6f);
     printf(fails ? "CONFIG TEST FAILED (%d)\n" : "CONFIG TEST PASSED\n", fails);
     return fails;

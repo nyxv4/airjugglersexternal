@@ -304,6 +304,10 @@ namespace sdk
     static uintptr_t s_modelOff = 0;
     static uintptr_t s_teamOff = 0;
     static uintptr_t s_modelPlayer = 0;
+    static uintptr_t s_lastFdm = 0;   // raw fake-datamodel read - diagnostics
+    static int s_resolveStage = 0;    // 0 none 1 fdm 2 dm 3 ws/pl 4 lp 5 ok
+    uintptr_t LastFdm() { return s_lastFdm; }
+    int ResolveStage() { return s_resolveStage; }
 
     // Player.ModelInstance is not in rbxoffsets. Find the self-pointer by
     // looking for a Model whose name matches the player and that owns a
@@ -347,11 +351,15 @@ namespace sdk
 
     bool Resolve()
     {
+        s_resolveStage = 0;
         if (!g_mem.IsAttached() || !offsets::Ready()) return false;
 
         uintptr_t fdm = g_mem.ReadPtr(g_mem.base + OFF("FakeDataModel", "Pointer"));
+        s_lastFdm = fdm;
+        s_resolveStage = 1;
         uintptr_t dm = fdm ? g_mem.ReadPtr(fdm + OFF("FakeDataModel", "RealDataModel")) : 0;
         if (!dm) return false;
+        s_resolveStage = 2;
 
         uintptr_t ws = 0, pl = 0;
         Instance dmI(dm);
@@ -362,10 +370,12 @@ namespace sdk
             else if (cl == "Players") pl = c.addr;
         }
         if (!ws || !pl) return false;
+        s_resolveStage = 3;
 
         uintptr_t cam = g_mem.ReadPtr(ws + OFF("Workspace", "CurrentCamera"));
         uintptr_t lp = g_mem.ReadPtr(pl + OFF("Player", "LocalPlayer"));
         if (!lp) return false;
+        s_resolveStage = 4;
 
         // Dynamic offsets. Once found, install overrides so every existing
         // OFF("Player","ModelInstance") / OFF("Player","Team") call works.
@@ -397,7 +407,9 @@ namespace sdk
 
         uintptr_t localChar = g_mem.ReadPtr(lp + s_modelOff);
         w = { dm, ws, pl, cam, lp, localChar };
-        return w.workspace && w.players && w.localPlayer && w.camera;
+        bool ok = w.workspace && w.players && w.localPlayer && w.camera;
+        if (ok) s_resolveStage = 5;
+        return ok;
     }
 
     const World& Get() { return w; }
