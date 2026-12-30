@@ -7,12 +7,18 @@
 #include <fstream>
 #include <string>
 #include <shellapi.h>
+#include <atomic>
+#include <thread>
 
 // build number comes from NYX_VERSION in settings.h - never hardcode
 // a second copy or the updater loops forever (build < remote VERSION)
 static const int NYX_BUILD = atoi(NYX_VERSION);
 
 static const char* kRepoBase = "https://raw.githubusercontent.com/nyxv4/airjugglersexternal/main";
+
+// set by the background update check once a swapped exe is staged - the
+// overlay loop exits on it so the bat can replace the binary
+std::atomic<bool> g_nyxUpdatePending{ false };
 
 // returns true if an update was downloaded and a swap is pending
 static bool CheckForUpdate()
@@ -74,7 +80,14 @@ static void DumpSettings()
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 {
 #ifndef NYX_EXTERNAL_ONLY
-    if (CheckForUpdate()) return 0;
+    // the version check (and any exe download) used to run before the
+    // window existed - a slow GitHub stalled every launch. It runs beside
+    // startup now; when a swap is staged the overlay loop exits so the bat
+    // can replace + relaunch the exe.
+    std::thread([] {
+        try { if (CheckForUpdate()) g_nyxUpdatePending = true; }
+        catch (...) {}
+    }).detach();
 #endif
 
     std::error_code ec;

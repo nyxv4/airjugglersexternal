@@ -14,6 +14,7 @@
 namespace offsets
 {
     bool Fetch();                 // fetch verified dump, fall back to cache
+    void FetchAsync();            // Fetch() on a worker - never blocks the render loop
     void Invalidate();            // drop the in-memory table so Fetch retries
     // tell the fetcher which build the attached client actually is
     // (fishstrap/bloxstrap can pin non-LIVE channels)

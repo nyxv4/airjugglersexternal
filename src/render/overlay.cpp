@@ -64,6 +64,11 @@ static std::atomic<bool> g_running{ true };
 static int g_width = 0, g_height = 0;
 static DWORD g_resolveFailSince = 0; // attach ok but Resolve keeps failing
 
+// set by the deferred update check in main.cpp once a new exe is staged -
+// exit cleanly so the bat can swap + relaunch (update check runs off the
+// startup path now, so a slow GitHub no longer delays the window)
+extern std::atomic<bool> g_nyxUpdatePending;
+
 // ── centralized hybrid gate ────────────────────────────────────────────────
 // One place decides whether in-process functionality is available: the user
 // enabled it AND the payload is heartbeating. Dependent features call this;
@@ -6469,6 +6474,11 @@ void Overlay::Run()
         }
         if (!g_running) break;
         if (key_down(VK_END)) { g_running = false; break; }
+        if (g_nyxUpdatePending)
+        {
+            Log("[nyx] update staged - exiting for swap");
+            g_running = false; break;
+        }
 
         // frame dt for aimbot smoothing/shake
         {
@@ -6552,12 +6562,20 @@ void Overlay::Run()
             SetMenuVisible(!g_cfg.menuVisible);
         prevMenuKey = menuKey; prevIns = insKey;
 
-        // offsets fetch on its own cadence (attach can invalidate via hint)
+        // offsets fetch on its own cadence (attach can invalidate via hint);
+        // the HTTP chain runs on a worker so a slow host can't freeze frames
         static DWORD lastFetch = 0;
+        static bool fetchWasReady = false;
         if (!offsets::Ready() && GetTickCount() - lastFetch > 15000)
         {
             lastFetch = GetTickCount();
-            Log("[nyx] offsets fetch: %s", offsets::Fetch() ? "ok" : "FAILED");
+            offsets::FetchAsync();
+        }
+        if (offsets::Ready() != fetchWasReady)
+        {
+            fetchWasReady = offsets::Ready();
+            if (fetchWasReady)
+                Log("[nyx] offsets ready: %s", offsets::ClientVersion().c_str());
         }
 
         // auto-attach
@@ -6578,7 +6596,7 @@ void Overlay::Run()
                     offsets::SetClientVersionHint(vm[0].str());
                     Log("[nyx] client build %s", vm[0].str().c_str());
                 }
-                if (!offsets::Ready()) offsets::Fetch();
+                if (!offsets::Ready()) offsets::FetchAsync();
                 bool r = sdk::Resolve();
                 auto& w = sdk::Get();
                 Log("[nyx] resolve=%d stage=%d fdm=0x%llx dm=0x%llx ws=0x%llx pl=0x%llx lp=0x%llx cam=0x%llx offsets=%s",

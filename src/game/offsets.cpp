@@ -6,6 +6,8 @@
 #include <fstream>
 #include <sstream>
 #include <cstring>
+#include <atomic>
+#include <thread>
 
 namespace offsets
 {
@@ -285,6 +287,34 @@ namespace offsets
         ready = false;
         table.clear();
         overrides.clear();
+    }
+
+    static std::atomic<bool> fetching{ false };
+
+    // Fetch() walks up to ~8 sequential HTTP sources at 5s timeouts each -
+    // called directly it froze the render loop for tens of seconds on slow
+    // or offline hosts. A detached worker does the chain while callers poll
+    // Ready(). One worker at a time; a stale version is discarded and the
+    // caller's cadence simply kicks another pass.
+    void FetchAsync()
+    {
+        if (ready || fetching.exchange(true)) return;
+        std::thread([] {
+            try
+            {
+                for (int pass = 0; pass < 2 && Fetch(); ++pass)
+                {
+                    // a client hint that landed mid-fetch wins over the
+                    // "latest" dump just resolved - drop and retry exact
+                    std::lock_guard<std::mutex> lock(mtx);
+                    if (clientHint.empty() || version == clientHint) break;
+                    ready = false;
+                    table.clear();
+                }
+            }
+            catch (...) {}
+            fetching = false;
+        }).detach();
     }
 
     uintptr_t Get(const char* cls, const char* field)
