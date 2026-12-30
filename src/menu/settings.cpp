@@ -1,5 +1,7 @@
 #include "settings.h"
 #include <fstream>
+#include <algorithm>
+#include <cmath>
 #include <sstream>
 #include <unordered_map>
 
@@ -468,22 +470,16 @@ bool config::Load(const std::filesystem::path& path)
     g_cfg.autoload = get("autoload", "");
 
     // ---- catvape parity ----
-    g_cfg.kaSwingRange = toFloat(get("ka_swingrange", "13"), 13.f);
-    if (g_cfg.kaSwingRange < 1.f) g_cfg.kaSwingRange = 1.f;
-    if (g_cfg.kaSwingRange > 30.f) g_cfg.kaSwingRange = 30.f;
-    g_cfg.kaAttackRange = toFloat(get("ka_attackrange", "13"), 13.f);
-    if (g_cfg.kaAttackRange < 1.f) g_cfg.kaAttackRange = 1.f;
-    if (g_cfg.kaAttackRange > 30.f) g_cfg.kaAttackRange = 30.f;
-    g_cfg.kaMaxAngle = toFloat(get("ka_maxangle", "90"), 90.f);
-    if (g_cfg.kaMaxAngle < 1.f) g_cfg.kaMaxAngle = 1.f;
-    if (g_cfg.kaMaxAngle > 360.f) g_cfg.kaMaxAngle = 360.f;
+    auto bounded = [](const std::string& value, float fallback, float low, float high) {
+        float f = toFloat(value, fallback);
+        return std::isfinite(f) ? std::clamp(f, low, high) : fallback;
+    };
+    g_cfg.kaSwingRange = bounded(get("ka_swingrange", "13"), 13.f, 1.f, 30.f);
+    g_cfg.kaAttackRange = bounded(get("ka_attackrange", "13"), 13.f, 1.f, 30.f);
+    g_cfg.kaMaxAngle = bounded(get("ka_maxangle", "90"), 90.f, 1.f, 360.f);
     g_cfg.kaMaxTargets = clampi(toInt(get("ka_maxtargets", "10"), 10), 1, 10);
-    g_cfg.kaCpsMin = toFloat(get("ka_cpsmin", "12"), 12.f);
-    g_cfg.kaCpsMax = toFloat(get("ka_cpsmax", "12"), 12.f);
-    if (g_cfg.kaCpsMin < 1.f) g_cfg.kaCpsMin = 1.f;
-    if (g_cfg.kaCpsMin > 20.f) g_cfg.kaCpsMin = 20.f;
-    if (g_cfg.kaCpsMax < g_cfg.kaCpsMin) g_cfg.kaCpsMax = g_cfg.kaCpsMin;
-    if (g_cfg.kaCpsMax > 20.f) g_cfg.kaCpsMax = 20.f;
+    g_cfg.kaCpsMin = bounded(get("ka_cpsmin", "12"), 12.f, 1.f, 20.f);
+    g_cfg.kaCpsMax = std::max(g_cfg.kaCpsMin, bounded(get("ka_cpsmax", "12"), 12.f, 1.f, 20.f));
     g_cfg.kaRequireMouse = get("ka_requiremouse", "0") == "1";
     g_cfg.kaFaceTarget = get("ka_facetarget", "0") == "1";
     g_cfg.cvVelOn = get("cv_vel_on", "0") == "1";
@@ -550,11 +546,39 @@ bool config::Load(const std::filesystem::path& path)
     if (g_cfg.hitboxCvExpand < 0.f) g_cfg.hitboxCvExpand = 0.f;
     if (g_cfg.hitboxCvExpand > 14.4f) g_cfg.hitboxCvExpand = 14.4f;
     // minexe parity
-    g_cfg.kaTargetMode = std::atoi(get("ka_targetmode", "0").c_str());
-    g_cfg.kaAirHitChance = toFloat(get("ka_airhitchance", "100"), 100.f);
-    g_cfg.kaSwingMode = std::atoi(get("ka_swingmode", "0").c_str());
+    g_cfg.kaTargetMode = clampi(toInt(get("ka_targetmode", "0"), 0), 0, 1);
+    g_cfg.kaAirHitChance = bounded(get("ka_airhitchance", "100"), 100.f, 0.f, 100.f);
+    g_cfg.kaSwingMode = clampi(toInt(get("ka_swingmode", "0"), 0), 0, 2);
     g_cfg.kaLimitToItems = get("ka_limititems", "1") == "1";
     g_cfg.kaTargetNpcs = get("ka_targetnpcs", "0") == "1";
+    g_cfg.kaTargetPlayers = get("ka_targetplayers", "1") == "1";
+    g_cfg.kaSwingLimit = bounded(get("ka_swinglimit", "0"), 0.f, 0.f, 30.f);
+    g_cfg.kaAttackDelay = bounded(get("ka_attackdelay", "0"), 0.f, 0.f, 2.f);
+    g_cfg.kaFreshAim = get("ka_freshaim", "0") == "1";
+    g_cfg.kaRateLimit = get("ka_ratelimit", "0") == "1";
+    g_cfg.kaClicksPerTen = clampi(toInt(get("ka_clicksperten", "35"), 35), 1, 200);
+    g_cfg.aimSwordOnly = get("aim_swordonly", "0") == "1";
+    g_cfg.projectileAim = get("projectile_aim", "0") == "1";
+    g_cfg.projectilePart = clampi(toInt(get("projectile_part", "1"), 1), 0, 3);
+    g_cfg.projectileFov = bounded(get("projectile_fov", "400"), 400.f, 10.f, 1000.f);
+    g_cfg.projectileMs = bounded(get("projectile_lead", "100"), 100.f, 0.f, 300.f);
+    g_cfg.projectileTeam = get("projectile_team", "1") == "1";
+    g_cfg.projectileWall = get("projectile_wall", "0") == "1";
+    g_cfg.triggerSword = get("trigger_sword", "0") == "1";
+    g_cfg.triggerAngle = bounded(get("trigger_angle", "360"), 360.f, 1.f, 360.f);
+    g_cfg.triggerRange = bounded(get("trigger_range", "0"), 0.f, 0.f, 60.f);
+    g_cfg.triggerCps = bounded(get("trigger_cps", "8.33"), 8.33f, 1.f, 20.f);
+    g_cfg.fastPlace = get("fast_place", "0") == "1";
+    g_cfg.collectMetal = get("collect_metal", "1") == "1";
+    g_cfg.collectBees = get("collect_bees", "1") == "1";
+    g_cfg.collectStars = get("collect_stars", "1") == "1";
+    g_cfg.collectKey = clampi(toInt(get("collect_key", "69"), 69), 1, 255);
+    g_cfg.espKitRender = get("esp_kit_render", "0") == "1";
+    g_cfg.espHitFlash = get("esp_hit_flash", "0") == "1";
+    g_cfg.espDrops = get("esp_drops", "1") == "1";
+    g_cfg.espCrops = get("esp_crops", "1") == "1";
+    g_cfg.espGenerators = get("esp_generators", "1") == "1";
+    g_cfg.uiUncap = get("ui_uncap", "0") == "1";
     g_cfg.hitboxCvX = toFloat(get("hitbox_cv_x", "2"), 2.f);
     g_cfg.hitboxCvY = toFloat(get("hitbox_cv_y", "2"), 2.f);
     g_cfg.hitboxCvZ = toFloat(get("hitbox_cv_z", "1"), 1.f);
@@ -930,6 +954,34 @@ bool config::Save(const std::filesystem::path& path)
     f << "ka_swingmode=" << g_cfg.kaSwingMode << "\n";
     f << "ka_limititems=" << g_cfg.kaLimitToItems << "\n";
     f << "ka_targetnpcs=" << g_cfg.kaTargetNpcs << "\n";
+    f << "ka_targetplayers=" << g_cfg.kaTargetPlayers << "\n";
+    f << "ka_swinglimit=" << g_cfg.kaSwingLimit << "\n";
+    f << "ka_attackdelay=" << g_cfg.kaAttackDelay << "\n";
+    f << "ka_freshaim=" << g_cfg.kaFreshAim << "\n";
+    f << "ka_ratelimit=" << g_cfg.kaRateLimit << "\n";
+    f << "ka_clicksperten=" << g_cfg.kaClicksPerTen << "\n";
+    f << "aim_swordonly=" << g_cfg.aimSwordOnly << "\n";
+    f << "projectile_aim=" << g_cfg.projectileAim << "\n";
+    f << "projectile_part=" << g_cfg.projectilePart << "\n";
+    f << "projectile_fov=" << g_cfg.projectileFov << "\n";
+    f << "projectile_lead=" << g_cfg.projectileMs << "\n";
+    f << "projectile_team=" << g_cfg.projectileTeam << "\n";
+    f << "projectile_wall=" << g_cfg.projectileWall << "\n";
+    f << "trigger_sword=" << g_cfg.triggerSword << "\n";
+    f << "trigger_angle=" << g_cfg.triggerAngle << "\n";
+    f << "trigger_range=" << g_cfg.triggerRange << "\n";
+    f << "trigger_cps=" << g_cfg.triggerCps << "\n";
+    f << "fast_place=" << g_cfg.fastPlace << "\n";
+    f << "collect_metal=" << g_cfg.collectMetal << "\n";
+    f << "collect_bees=" << g_cfg.collectBees << "\n";
+    f << "collect_stars=" << g_cfg.collectStars << "\n";
+    f << "collect_key=" << g_cfg.collectKey << "\n";
+    f << "esp_kit_render=" << g_cfg.espKitRender << "\n";
+    f << "esp_hit_flash=" << g_cfg.espHitFlash << "\n";
+    f << "esp_drops=" << g_cfg.espDrops << "\n";
+    f << "esp_crops=" << g_cfg.espCrops << "\n";
+    f << "esp_generators=" << g_cfg.espGenerators << "\n";
+    f << "ui_uncap=" << g_cfg.uiUncap << "\n";
     f << "hitbox_cv_x=" << g_cfg.hitboxCvX << "\n";
     f << "hitbox_cv_y=" << g_cfg.hitboxCvY << "\n";
     f << "hitbox_cv_z=" << g_cfg.hitboxCvZ << "\n";

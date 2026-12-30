@@ -63,7 +63,9 @@ static void DumpSettings()
       << " bedwars=" << g_cfg.bedwarsOnly << "\n";
     f << "  combat: hitboxEsp=" << g_cfg.espHitbox << " hitfix=" << g_cfg.hitfixEnabled
       << " hitfixMult=" << g_cfg.hitfixMult
-      << " killaura=" << g_cfg.killauraEnabled << " kaCps=" << g_cfg.killauraCps
+      << " killaura=" << g_cfg.killauraEnabled << " kaCps=" << g_cfg.kaCpsMin << "-" << g_cfg.kaCpsMax
+      << " kaTarget=" << g_cfg.kaSwingRange << " kaAttack=" << g_cfg.kaAttackRange
+      << " kaNpcs=" << g_cfg.kaTargetNpcs << " kaItems=" << g_cfg.kaLimitToItems
       << " antiVoid=" << g_cfg.antiVoid << "\n";
     f << "  hud: enabled=" << g_cfg.hudEnabled << " watermark=" << g_cfg.watermark
       << " keybinds=" << g_cfg.keybindList << " uiScale=" << g_cfg.uiScale << "\n";
@@ -71,9 +73,12 @@ static void DumpSettings()
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int)
 {
-    if (CheckForUpdate()) return 0; // updater bat swaps exe and relaunches
+#ifndef NYX_EXTERNAL_ONLY
+    if (CheckForUpdate()) return 0;
+#endif
 
-    CreateDirectoryA("config", nullptr);
+    std::error_code ec;
+    std::filesystem::create_directories(config::Directory(), ec);
     config::Load();
     DumpSettings();
 

@@ -119,7 +119,7 @@ struct Settings
     bool uiParticles = false;
     nyx::ui::Colors uiColors{};
     float uiOpacity = 0.97f;    // overall window background alpha 0.5-1.0
-    int uiLayout = 1;           // sidebar is the only layout now
+    int uiLayout = 1;           // 0 = classic, 1 = floating panels
     float accent[3] = { 0.55f, 0.30f, 0.95f }; // nyx purple
     bool accentOverride = false; // false = use the selected theme's own accent
     // master switch for everything drawn on screen outside the menu
@@ -311,6 +311,36 @@ struct Settings
     bool  kaLimitToItems = true;   // only swing while holding a sword
     bool  kaTargetNpcs = false;    // include g_npcs candidates
     float hitboxCvX = 2.f, hitboxCvY = 2.f, hitboxCvZ = 1.f; // minexe native sizes 2x2x1
+
+    // Floating menu options. kaSwingRange remains the legacy target radius.
+    bool kaTargetPlayers = true;
+    float kaSwingLimit = 0.f;
+    float kaAttackDelay = 0.f;
+    bool kaFreshAim = false;
+    bool kaRateLimit = false;
+    int kaClicksPerTen = 35;
+    bool aimSwordOnly = false;
+    bool projectileAim = false;
+    int projectilePart = 1;
+    float projectileFov = 400.f;
+    float projectileMs = 100.f;
+    bool projectileTeam = true;
+    bool projectileWall = false;
+    bool triggerSword = false;
+    float triggerAngle = 360.f;
+    float triggerRange = 0.f;
+    float triggerCps = 8.33f;
+    bool fastPlace = false;
+    bool collectMetal = true;
+    bool collectBees = true;
+    bool collectStars = true;
+    int collectKey = 69;
+    bool espKitRender = false;
+    bool espHitFlash = false;
+    bool espDrops = true;
+    bool espCrops = true;
+    bool espGenerators = true;
+    bool uiUncap = false;
 
     // overlay/app (minexe Settings tab) - streamproof already exists as g_cfg.streamproof
     bool  mxHideConsole = false;   // hide our console window (reset each launch)

@@ -34,6 +34,7 @@
 #include "ui_input.h"
 #include "ui_panels.h"
 #include "ui_bind_panel.h"
+#include "ui_min_menu.h"
 #include <dwmapi.h>
 #include <algorithm>
 #include <atomic>
@@ -153,12 +154,14 @@ static void mouse_move(int dx, int dy)
     SendInput(1, &in, sizeof(in));
 }
 
-static void mouse_click()
+static bool mouse_click()
 {
     INPUT in[2]{};
     in[0].type = INPUT_MOUSE; in[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
     in[1].type = INPUT_MOUSE; in[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
-    SendInput(2, in, sizeof(in[0]));
+    const UINT sent = SendInput(2, in, sizeof(in[0]));
+    if (sent == 1) SendInput(1, &in[1], sizeof(in[1]));
+    return sent == 2;
 }
 
 static void mouse_rclick()
@@ -677,52 +680,35 @@ static uintptr_t LocalHumanoid()
     return g_moveHum;
 }
 
-// lowercase name of the held Tool, cached ~500ms (empty when hands are out)
-static const std::string& LocalToolName()
+// The inventory can change on a hotbar swap or a respawn.
+static nyx::ka::Item LocalEquipment()
 {
-    static std::string tool;
-    static DWORD toolAt = 0;
-    DWORD now = GetTickCount();
-    if (now >= toolAt)
+    static nyx::ka::Item item = nyx::ka::Item::None;
+    static uintptr_t previous = 0;
+    static uint64_t refreshAt = 0;
+    const auto now = GetTickCount64();
+    const auto& w = sdk::Get();
+    const uintptr_t character = w.localPlayer
+        ? g_mem.ReadPtr(w.localPlayer + OFF("Player", "ModelInstance")) : 0;
+    if (character != previous || now >= refreshAt)
     {
-        toolAt = now + 500;
-        tool.clear();
-        auto& w = sdk::Get();
-        if (w.localPlayer)
-        {
-            uintptr_t charAddr = g_mem.ReadPtr(w.localPlayer + OFF("Player", "ModelInstance"));
-            if (charAddr)
-                for (auto& c : Instance(charAddr).GetChildren())
-                    if (c.GetClassName() == "Tool") { tool = ToLower(c.GetName()); break; }
-        }
+        nyx::ka::Equipment equipment;
+        if (character)
+            for (auto& child : Instance(character).GetChildren())
+            {
+                const auto cls = child.GetClassName();
+                if (cls == "Tool" || cls == "Accessory")
+                    equipment.observe(cls, ToLower(child.GetName()));
+            }
+        item = equipment.held();
+        previous = character;
+        refreshAt = now + 75;
     }
-    return tool;
+    return item;
 }
 
-static bool LocalToolIsBow()
-{
-    const std::string& tool = LocalToolName();
-    return tool.find("bow") != std::string::npos ||
-           tool.find("crossbow") != std::string::npos ||
-           tool.find("slingshot") != std::string::npos ||
-           tool.find("musket") != std::string::npos;
-}
-
-// minexe 'Limit to items': the held item must have sword stats. Externally
-// that's name-matching the bedwars melee tools.
-static bool LocalToolIsSword()
-{
-    const std::string& tool = LocalToolName();
-    if (tool.empty()) return false;
-    return tool.find("sword") != std::string::npos ||
-           tool.find("dagger") != std::string::npos ||
-           tool.find("scythe") != std::string::npos ||
-           tool.find("blade") != std::string::npos ||
-           tool.find("katana") != std::string::npos ||
-           tool.find("axe") != std::string::npos ||
-           tool.find("hammer") != std::string::npos ||
-           tool.find("mace") != std::string::npos;
-}
+static bool LocalToolIsBow() { return LocalEquipment() == nyx::ka::Item::Ranged; }
+static bool LocalToolIsSword() { return LocalEquipment() == nyx::ka::Item::Melee; }
 
 // ------------------------------------------------------------ team logic --
 static int LocalTeamId()
@@ -849,8 +835,9 @@ static void CollectPlayers()
         uintptr_t hum = LocalHumanoid();
         if (hum)
         {
-            int st = g_mem.Read<int>(hum + OFF("Humanoid", "HumanoidStateID"));
-            g_localKnocked = (st >= 0 && st <= 2);
+            int st = -1;
+            if (g_mem.Read(hum + OFF("Humanoid", "HumanoidStateID"), &st, sizeof st))
+                g_localKnocked = st >= 0 && st <= 2;
         }
     }
 
@@ -917,7 +904,7 @@ static void CollectPlayers()
         pb.recall = recall;
         pb.armor = armor;
         if (upperAddr && upperAddr != hrp &&
-            (g_cfg.aimbotPart == 1 || g_cfg.aimbotPart == 3 || g_cfg.espChest3d))
+            (g_cfg.aimbotPart == 1 || g_cfg.aimbotPart == 3 || g_cfg.projectileAim || g_cfg.espChest3d))
             pb.upperWorld = Instance::PartPosition(upperAddr);
         else pb.upperWorld = root;
         // look dir only needed by look-lines/dir-arrows/teleports - read
@@ -1167,8 +1154,62 @@ static void UpdateOccluders()
 }
 
 // --------------------------------------------------------------- ESP ------
+// A null draw list measures the same stack for intel labels above it.
+static float EspLabelStack(const PlayerBox& p, ImDrawList* dl = nullptr, ImU32 color = 0)
+{
+    const float cx = (p.x1 + p.x2) * .5f, line = ImGui::GetTextLineHeight();
+    float y = p.y1 - 2.f;
+    const bool name = g_cfg.espName && !p.name.empty();
+    const bool inlineKit = !p.isNpc && g_cfg.espKit && !g_cfg.espKitRender;
+    if (name || inlineKit)
+    {
+        y -= line;
+        if (dl)
+        {
+            char kit[64]{};
+            if (inlineKit) snprintf(kit, sizeof kit, "%s[%s]", name ? " " : "",
+                                    p.kit.empty() ? "UNKNOWN" : p.kit.c_str());
+            const float nw = name ? ImGui::CalcTextSize(p.name.c_str()).x : 0.f;
+            const float x = cx - (nw + ImGui::CalcTextSize(kit).x) * .5f;
+            if (name) dl->AddText({ x, y }, color, p.name.c_str());
+            if (inlineKit) dl->AddText({ x + nw, y }, p.kitAttr && p.kitCol
+                ? p.kitCol : IM_COL32(130, 130, 145, 255), kit);
+        }
+        y -= 2.f;
+    }
+    if (!p.isNpc && g_cfg.espKitRender && !p.kit.empty() && p.kit != "UNKNOWN")
+    {
+        y -= line + 4.f;
+        if (dl)
+        {
+            const float half = ImGui::CalcTextSize(p.kit.c_str()).x * .5f;
+            const ImU32 ink = p.kitCol ? p.kitCol : IM_COL32(195, 202, 248, 255);
+            dl->AddRectFilled({ cx - half - 7.f, y }, { cx + half + 7.f, y + line + 4.f },
+                              IM_COL32(13, 15, 30, 224), (line + 4.f) * .5f);
+            dl->AddText({ cx - half, y + 2.f }, ink, p.kit.c_str());
+        }
+        y -= 2.f;
+    }
+    if (!p.isNpc && g_cfg.espTeamEsp)
+    {
+        const char* tag = p.teammate ? "TEAM" : "ENEMY";
+        const bool above = g_cfg.espTeamPos == 0;
+        if (dl) dl->AddText({ cx - ImGui::CalcTextSize(tag).x * .5f, above ? y - line : p.y2 + 14.f },
+                            color, tag);
+        if (above) y -= line + 2.f;
+    }
+    return y;
+}
+
 static void DrawEsp(ImDrawList* dl)
 {
+    // This shows an observed health decrease, regardless of its source.
+    struct Flash { float health = 0.f; ULONGLONG seen = 0, until = 0; };
+    static std::unordered_map<uintptr_t, Flash> flashes;
+    const auto now = GetTickCount64();
+    if (g_cfg.espHitFlash) std::erase_if(flashes, [now](const auto& e) { return now - e.second.seen > 500; });
+    else if (!flashes.empty()) flashes.clear();
+
     bool visOn = g_cfg.espVisCheck, visRayOn = g_cfg.espVisRay;
     Vec3 visEye{};
     if (visOn || visRayOn)
@@ -1202,6 +1243,17 @@ static void DrawEsp(ImDrawList* dl)
         ImU32 cLabel = p.teammate ? teamTextCol : enemyTextCol;
         float cx = (p.x1 + p.x2) / 2.f;
 
+        if (g_cfg.espHitFlash && p.humanoid && p.maxHealth > 0.f &&
+            std::isfinite(p.health) && p.health >= 0.f)
+        {
+            auto& sample = flashes[p.humanoid];
+            if (p.health < sample.health) sample.until = now + 200;
+            sample.seen = now;
+            sample.health = p.health;
+            if (sample.until > now)
+                dl->AddRectFilled({ p.x1, p.y1 }, { p.x2, p.y2 },
+                                  IM_COL32(255, 42, 55, int((sample.until - now) * 90 / 200)));
+        }
         if (g_cfg.espChams)
             dl->AddRectFilled({ p.x1, p.y1 }, { p.x2, p.y2 },
                               p.teammate ? IM_COL32(60, 200, 100, 35) : IM_COL32(255, 70, 70, 35));
@@ -1233,43 +1285,7 @@ static void DrawEsp(ImDrawList* dl)
                 dl->AddRect({ p.x1, p.y1 }, { p.x2, p.y2 }, p.teammate ? teamTextCol : boxCol, 0.f, 0, 1.5f);
         }
 
-        // team/enemy tag - above the name or under the box per espTeamPos
-        if (g_cfg.espTeamEsp && !p.isNpc)
-        {
-            const char* tag = p.teammate ? "TEAM" : "ENEMY";
-            ImVec2 ts = ImGui::CalcTextSize(tag);
-            float ty = g_cfg.espTeamPos == 0
-                ? p.y1 - ImGui::GetTextLineHeight() * 2.f - 4.f
-                : p.y2 + 14.f;
-            dl->AddText({ cx - ts.x / 2.f, ty }, p.teammate ? teamTextCol : enemyTextCol, tag);
-        }
-
-        // name + kit on one centred line above the box
-        if ((g_cfg.espName && !p.name.empty()) || (g_cfg.espKit && !p.isNpc))
-        {
-            char kbuf[64] = {};
-            ImU32 kitDrawCol = p.kitCol ? p.kitCol : IM_COL32(130, 130, 145, 255);
-            if (g_cfg.espKit && !p.isNpc)
-            {
-                if (p.kitAttr && !p.kit.empty())
-                    snprintf(kbuf, sizeof(kbuf), " [%s]", p.kit.c_str());
-                else if (!p.kit.empty())
-                {
-                    snprintf(kbuf, sizeof(kbuf), " [%s]", p.kit.c_str());
-                    kitDrawCol = IM_COL32(130, 130, 145, 255);
-                }
-                else
-                    snprintf(kbuf, sizeof(kbuf), " [UNKNOWN]");
-            }
-            bool hasName = g_cfg.espName && !p.name.empty();
-            bool hasKit = kbuf[0] != 0;
-            float nameW = hasName ? ImGui::CalcTextSize(p.name.c_str()).x : 0.f;
-            float kitW = hasKit ? ImGui::CalcTextSize(kbuf).x : 0.f;
-            float tx = cx - (nameW + kitW) / 2.f;
-            float ty = p.y1 - ImGui::GetTextLineHeight() - 2.f;
-            if (hasName) { dl->AddText({ tx, ty }, cLabel, p.name.c_str()); tx += nameW; }
-            if (hasKit) dl->AddText({ tx, ty }, kitDrawCol, kbuf);
-        }
+        EspLabelStack(p, dl, cLabel);
         float belowY = p.y2 + 2.f;
         if (g_cfg.espDistance)
         {
@@ -1550,7 +1566,8 @@ static void ScanObjectEsp()
                 }
             }
             // catvape BedESP: beds are models containing a 'Blanket' part
-            if (!matched && g_cfg.cvBedEsp && cls == "Model" && seenModels.insert(f.inst).second)
+            if (!matched && (g_cfg.cvBedEsp || g_cfg.mxBedAlarm || g_cfg.mxBedDefense) &&
+                cls == "Model")
             {
                 for (auto& c : in.GetChildren())
                 {
@@ -1703,6 +1720,11 @@ static void DrawObjEntries(ImDrawList* dl, const std::vector<ObjEspEntry>& list)
     Vec3 lpos = CachedLocalPos();
     for (auto& e : list)
     {
+        if (!g_cfg.cvBedEsp && !strcmp(e.label, "BED")) continue;
+        if (!g_cfg.cvStorageEsp && !strcmp(e.label, "CHEST")) continue;
+        if (!g_cfg.espGenerators && strstr(e.label, " GEN")) continue; // includes upgraded GEN T<n>
+        if (!g_cfg.espCrops && (!strcmp(e.label, "CARROT") || !strcmp(e.label, "MELON") ||
+            !strcmp(e.label, "PUMPKIN") || !strcmp(e.label, "SHROOM"))) continue;
         if (Instance::PartTransparency(e.part) > 0.9f) continue;
         Vec3 pos = Instance::PartPosition(e.part);
         if (pos.x == 0.f && pos.y == 0.f && pos.z == 0.f) continue;
@@ -1725,7 +1747,7 @@ static void DrawObjEsp(ImDrawList* dl)
 {
     if (!g_cfg.objEsp) return;
     DrawObjEntries(dl, g_objEsp);
-    DrawObjEntries(dl, g_itemDrops);
+    if (g_cfg.espDrops) DrawObjEntries(dl, g_itemDrops);
 }
 
 // ==================================================================
@@ -2204,7 +2226,12 @@ static bool g_aimRayBlocked = false;
 static void RunAimbot()
 {
     g_aimbotActive = false;
-    if (!g_cfg.aimbotEnabled || !g_mem.IsAttached()) return;
+    if (!g_mem.IsAttached() || (!g_cfg.aimbotEnabled && !g_cfg.projectileAim)) return;
+    const bool ranged = g_cfg.projectileAim && LocalToolIsBow();
+    if (!ranged && (!g_cfg.aimbotEnabled || (g_cfg.aimSwordOnly && !LocalToolIsSword()))) return;
+    const bool checkTeam = ranged ? g_cfg.projectileTeam : g_cfg.aimbotTeamCheck;
+    const bool checkWall = ranged ? g_cfg.projectileWall : g_cfg.aimbotWallCheck;
+    const int part = ranged ? g_cfg.projectilePart : g_cfg.aimbotPart;
     if (!IsBedWars()) return;
     static bool toggled = false, wasDown = false;
     if (!ActKey(g_cfg.aimbotKey, g_cfg.aimbotMode, toggled, wasDown)) return;
@@ -2217,7 +2244,7 @@ static void RunAimbot()
     float bestMetric = 1e9f, bestD = 0.f, tx = 0, ty = 0;
 
     Vec3 eye{};
-    if (g_cfg.aimbotWallCheck || g_cfg.aimbotRaycast)
+    if (checkWall || g_cfg.aimbotRaycast)
     {
         UpdateOccluders();
         Vec3 lp = CachedLocalPos();
@@ -2228,23 +2255,23 @@ static void RunAimbot()
     // instead of re-scanning every frame
     static uintptr_t stickyAddr = 0;
     const PlayerBox* stickyPb = nullptr;
-    if (g_cfg.aimbotSticky && stickyAddr)
+    if (!ranged && g_cfg.aimbotSticky && stickyAddr)
         stickyPb = FindPb(stickyAddr);
 
     for (auto& p : g_players)
     {
-        if (TargetFiltered(p, g_cfg.aimbotTeamCheck, true)) continue;
+        if (TargetFiltered(p, checkTeam, true)) continue;
         if (g_cfg.aimbotRangeCheck && p.dist > g_cfg.aimbotRange) continue;
         if (g_cfg.aimbotMinDistOn && p.dist < g_cfg.aimbotMinDist) continue;
-        if (g_cfg.aimbotWallCheck && !g_occluders.empty() &&
+        if (checkWall && !g_occluders.empty() &&
             RayBlockedSamples(eye, { p.rootWorld.x, p.rootWorld.y + 1.f, p.rootWorld.z }) >= 2)
             continue;
 
         // aim part: head / upper torso / root / closest-to-crosshair limb
         Vec3 aimWorld = p.headWorld;
-        if (g_cfg.aimbotPart == 1) aimWorld = p.upperWorld;
-        else if (g_cfg.aimbotPart == 2) aimWorld = p.rootWorld;
-        else if (g_cfg.aimbotPart == 3)
+        if (part == 1) aimWorld = p.upperWorld;
+        else if (part == 2) aimWorld = p.rootWorld;
+        else if (part == 3)
         {
             Vec2 hs0;
             float bd0 = 1e9f;
@@ -2258,9 +2285,9 @@ static void RunAimbot()
                 }
             }
         }
-        if (g_cfg.aimbotPrediction)
+        if (ranged || g_cfg.aimbotPrediction)
         {
-            float t = g_cfg.aimbotPredMs / 1000.f;
+            float t = (ranged ? g_cfg.projectileMs : g_cfg.aimbotPredMs) / 1000.f;
             aimWorld.x += p.headVel.x * t;
             aimWorld.y += p.headVel.y * t;
             aimWorld.z += p.headVel.z * t;
@@ -2273,7 +2300,7 @@ static void RunAimbot()
             py -= g_cfg.aimbotDropAmt * (p.dist / 10.f);
         float dx = px - cx, dy = py - cy;
         float d = sqrtf(dx * dx + dy * dy);
-        if (g_cfg.aimbotUseFov && d >= g_cfg.aimbotFov) continue;
+        if (ranged ? d >= g_cfg.projectileFov : (g_cfg.aimbotUseFov && d >= g_cfg.aimbotFov)) continue;
         float metric = (g_cfg.aimbotSort == 1) ? p.dist :
                        (g_cfg.aimbotSort == 2) ? p.health :
                        (g_cfg.aimbotSort == 3) ? 0.f : d;
@@ -2283,11 +2310,11 @@ static void RunAimbot()
     }
 
     // sticky: if the marked target is still valid it overrides selection
-    if (stickyPb && !TargetFiltered(*stickyPb, g_cfg.aimbotTeamCheck, true))
+    if (stickyPb && !TargetFiltered(*stickyPb, checkTeam, true))
     {
         Vec3 aimWorld = stickyPb->headWorld;
-        if (g_cfg.aimbotPart == 1) aimWorld = stickyPb->upperWorld;
-        else if (g_cfg.aimbotPart == 2) aimWorld = stickyPb->rootWorld;
+        if (part == 1) aimWorld = stickyPb->upperWorld;
+        else if (part == 2) aimWorld = stickyPb->rootWorld;
         Vec2 hs;
         if (sdk::WorldToScreen(aimWorld, hs) && hs.x != -1)
         {
@@ -2611,178 +2638,159 @@ static void FaceLocalToward(const Vec3& target)
 }
 
 // ------------------------------------------------------------- killaura ---
-// CatVape Killaura (games/universal.lua): candidates are entities within
-// 'Swing range' (sorted nearest-first like entitylib.AllPosition), filtered
-// by the 'Max angle' facing cone and wall check, capped at 'Max targets'.
-// Each CPS tick activates the tool once - here a real LMB SendInput click;
-// CatVape additionally firetouchinterests every part inside 'Attack range',
-// which an external can't do, so the nearest in-range candidate gets the
-// aim snap before the click (killauraAutoAim).
-// minexe-parity telemetry: 'why' string explains the current pause reason,
-// click timestamps feed the '[i] killaura: N sent, N clicks, delay X ms' line.
+// The activation edge must be sampled even with empty hands. An enabled
+// profile and an active key bind are separate states.
 static std::string g_kaWhy;
-static std::deque<DWORD> g_kaClicks;
-static uint64_t g_kaSent = 0;
-static float g_kaDelayMs = 0.f;
+static nyx::ka::Clicks g_kaStats;
+static nyx::ka::Activation g_kaBind;
+static uint64_t g_collectedAt = 0;
 
 static void RunKillaura()
 {
+    using namespace nyx::ka;
     g_killauraActive = false;
-    if (!g_cfg.killauraEnabled || !g_mem.IsAttached()) { g_kaWhy.clear(); return; }
-    if (!IsBedWars()) { g_kaWhy = "not in BedWars"; return; }
-    if (LocalToolIsBow()) { g_kaWhy = "bow held"; return; }
+    if (!g_cfg.killauraEnabled || !g_mem.IsAttached())
+    {
+        g_kaBind = {};
+        g_kaWhy.clear();
+        return;
+    }
+    const int key = g_cfg.killauraKey;
+    if (!g_kaBind.update(key, g_cfg.killauraMode, key_down(key)))
+    {
+        g_kaWhy = !key ? "No key bound. Choose Always on or set a key." :
+            std::string(g_cfg.killauraMode ? "Press " : "Hold ") + VkName(key) + " to activate";
+        return;
+    }
+    if (!IsBedWars()) { g_kaWhy = "Outside BedWars"; return; }
+    if (LocalToolIsBow()) { g_kaWhy = "Ranged weapon equipped"; return; }
     if (g_cfg.kaLimitToItems && !LocalToolIsSword())
     {
-        g_kaWhy = "held item has no sword stats (Limit to items)"; return;
+        g_kaWhy = "No melee item detected"; return;
     }
     if (g_cfg.kaRequireMouse && !key_down(VK_LBUTTON))
     {
-        g_kaWhy = "hold left mouse (your setting)"; return;
+        g_kaWhy = "Hold left mouse"; return;
     }
-
-    static bool toggled = false, wasDown = false;
-    if (!ActKey(g_cfg.killauraKey, g_cfg.killauraMode, toggled, wasDown))
+    if (g_cfg.aimbotKnockCheck && g_localKnocked) { g_kaWhy = "Knocked"; return; }
+    if (g_players.empty()) { g_kaWhy = "No targets visible"; return; }
+    if (!g_cfg.kaTargetPlayers && !g_cfg.kaTargetNpcs)
     {
-        g_kaWhy = "paused: activate the bind"; return;
+        g_kaWhy = "Select players or NPCs"; return;
     }
-    g_killauraActive = true;
-    if (g_players.empty()) { g_kaWhy = "no targets"; return; }
-    if (g_cfg.aimbotKnockCheck && g_localKnocked) { g_kaWhy = "you are knocked"; return; }
+    const Vec3 local = CachedLocalPos();
+    if (!g_localHrpAddr) { g_kaWhy = "Waiting for character"; return; }
+    const Vec3 facing = g_cfg.kaMaxAngle < 360.f ? LocalFacing() : Vec3{};
+    const bool aim = g_cfg.killauraAutoAim && g_cfg.kaSwingMode != 1;
+    sdk::Projector view{};
+    if (aim && !view.Init()) { g_kaWhy = "Camera unavailable"; return; }
+    if (g_cfg.killauraWallCheck) UpdateOccluders();
 
-    Vec3 lpos = CachedLocalPos();
-    Vec3 facing = LocalFacing();
-    Vec3 eye{};
-    bool wallOn = g_cfg.killauraWallCheck;
-    if (wallOn)
+    // Sort by true 3D distance. Reject unprojectable candidates before
+    // applying the cap so a hidden target cannot starve visible ones.
+    struct Candidate { const PlayerBox* p; float dist; Vec3 chest; Vec2 screen; };
+    std::vector<Candidate> candidates;
+    candidates.reserve(g_players.size());
+    bool skippedNpc = false;
+    for (const auto& p : g_players)
     {
-        UpdateOccluders();
-        eye = { lpos.x, lpos.y + 1.5f, lpos.z };
-    }
-
-    // gather candidates in swing range (nearest first), then cone filter
-    static const PlayerBox* cand[16];
-    int nCand = 0;
-    std::vector<const PlayerBox*> sorted;
-    sorted.reserve(g_players.size());
-    for (auto& p : g_players)
-    {
+        if (p.isNpc && !g_cfg.kaTargetNpcs) { skippedNpc = true; continue; }
+        if (!p.isNpc && !g_cfg.kaTargetPlayers) continue;
         if (p.teammate && g_cfg.killauraTeamCheck) continue;
-        if (g_cfg.killauraHealthCheck && p.health <= 0.f) continue;
+        if (g_cfg.killauraHealthCheck && !(p.health > 0.f)) continue;
         if (IsWhitelisted(p.playerAddr)) continue;
         if (p.invisible && g_cfg.aimbotInvisCheck) continue;
         if (p.forcefield && g_cfg.aimbotFfCheck) continue;
-        if (p.isNpc && !g_cfg.kaTargetNpcs) continue;
-        if (p.dist > g_cfg.kaSwingRange) continue;
-        sorted.push_back(&p);
+        const auto& r = p.rootWorld;
+        const float dx = r.x - local.x, dz = r.z - local.z;
+        const float dist = distance(dx, r.y - local.y, dz);
+        if (!(dist <= g_cfg.kaSwingRange)) continue;
+        if (!inCone(dx, dz, facing.x, facing.z, g_cfg.kaMaxAngle)) continue;
+        const Vec3 chest{r.x, r.y + .65f, r.z};
+        Vec2 screen{};
+        if (aim && (!view.Project(chest, screen) ||
+            !onScreen(screen.x - view.ox, screen.y - view.oy, view.rw, view.rh))) continue;
+        if (g_cfg.killauraWallCheck && !g_occluders.empty() &&
+            RayBlockedSamples({local.x, local.y + 1.5f, local.z}, chest) >= 2) continue;
+        candidates.push_back({&p, dist, chest, screen});
     }
-    std::sort(sorted.begin(), sorted.end(),
-        [](const PlayerBox* a, const PlayerBox* b) { return a->dist < b->dist; });
-
-    float halfCone = g_cfg.kaMaxAngle * 0.5f * 0.017453292f;
-    float cosHalf = cosf(halfCone);
-    for (auto* p : sorted)
+    if (candidates.empty())
     {
-        if (nCand >= g_cfg.kaMaxTargets || nCand >= 16) break;
-        Vec3 d{ p->rootWorld.x - lpos.x, 0.f, p->rootWorld.z - lpos.z };
-        float dl = sqrtf(d.x * d.x + d.z * d.z);
-        if (dl > 1e-4f && g_cfg.kaMaxAngle < 360.f)
-        {
-            float dp = (d.x * facing.x + d.z * facing.z) / dl;
-            if (dp < cosHalf) continue; // outside the facing cone
-        }
-        if (wallOn && !g_occluders.empty() &&
-            RayBlockedSamples(eye, { p->rootWorld.x, p->rootWorld.y + 1.f, p->rootWorld.z }) >= 2)
-            continue;
-        cand[nCand++] = p;
+        g_kaWhy = skippedNpc ? "No eligible player. Target NPCs is off." :
+            "No visible target within range and angle";
+        return;
     }
-    if (!nCand) { g_kaWhy = "no eligible target in swing range"; return; }
-
-    // pick the engaged target by 'Target mode': Distance prefers the nearest
-    // candidate inside attack range, Health prefers the lowest-hp one
-    const PlayerBox* best = cand[0];
+    std::sort(candidates.begin(), candidates.end(), [](const Candidate& a, const Candidate& b) {
+        return a.dist == b.dist ? a.p->hrpAddr < b.p->hrpAddr : a.dist < b.dist;
+    });
+    const float clickRange = g_cfg.kaSwingLimit > 0
+        ? std::min(g_cfg.kaSwingLimit, g_cfg.kaAttackRange) : g_cfg.kaAttackRange;
+    const auto count = std::min(candidates.size(), size_t(std::clamp(g_cfg.kaMaxTargets, 1, 10)));
+    const Candidate* chosen = &candidates.front();
     if (g_cfg.kaTargetMode == 1)
     {
-        const PlayerBox* inRange = nullptr;
-        for (int i = 0; i < nCand; i++)
+        for (size_t i = 1; i < count; ++i)
         {
-            if (cand[i]->health < best->health) best = cand[i];
-            if (cand[i]->dist <= g_cfg.kaAttackRange &&
-                (!inRange || cand[i]->health < inRange->health))
-                inRange = cand[i];
+            const auto& other = candidates[i];
+            if (chosen->dist <= clickRange && other.dist > clickRange) break;
+            if (other.p->health < chosen->p->health) chosen = &other;
         }
-        if (inRange) best = inRange;
     }
-    else
-        for (int i = 0; i < nCand; i++)
-            if (cand[i]->dist <= g_cfg.kaAttackRange) { best = cand[i]; break; }
-
-    // 'Air hit chance' - % of ticks allowed through while the target is
-    // airborne (vertical speed past a jump threshold)
-    if (g_cfg.kaAirHitChance < 100.f && fabsf(best->headVel.y) > 30.f &&
-        Rand01() * 100.f >= g_cfg.kaAirHitChance)
+    const PlayerBox& target = *chosen->p;
+    g_killauraActive = true;
+    if (g_cfg.kaFaceTarget) FaceLocalToward(target.rootWorld);
+    if (aim)
     {
-        g_kaWhy = "air hit chance skipped this hit"; return;
-    }
-
-    if (g_cfg.kaFaceTarget) FaceLocalToward(best->rootWorld);
-
-    // snap to the target so the swing's region check lands (external has
-    // no firetouchinterest, the click itself has to be on target).
-    // 'Swing only' skips this - clicks land wherever the user aims.
-    float cx = g_localX, cy = g_localY;
-    float aimDist = 0.f;
-    if (g_cfg.killauraAutoAim && g_cfg.kaSwingMode != 1)
-    {
-        Vec3 aimWorld{
-            best->headWorld.x + best->headVel.x * 0.09f,
-            best->headWorld.y + best->headVel.y * 0.09f,
-            best->headWorld.z + best->headVel.z * 0.09f };
+        const float x = view.ox + .5f * view.rw, y = view.oy + .5f * view.rh;
+        const auto& center = chosen->screen;
+        Vec2 goal = center;
         if (g_cfg.aimbotPrediction)
         {
-            float t = g_cfg.aimbotPredMs / 1000.f;
-            aimWorld.x += best->headVel.x * t;
-            aimWorld.y += best->headVel.y * t;
-            aimWorld.z += best->headVel.z * t;
+            const auto& v = target.headVel;
+            const float t = leadTime(VecLen(v), g_cfg.aimbotPredMs);
+            const auto& b = chosen->chest;
+            Vec2 projected;
+            if (view.Project({b.x + v.x*t, b.y + v.y*t, b.z + v.z*t}, projected) &&
+                onScreen(projected.x - view.ox, projected.y - view.oy, view.rw, view.rh))
+                goal = projected;
         }
-        Vec2 hs;
-        if (sdk::WorldToScreen(aimWorld, hs) && hs.x != -1.f)
+        const float factor = 1.f - std::exp(-26.f * std::clamp(g_frameDt, .001f, .05f));
+        if (std::hypot(goal.x - x, goal.y - y) > 1.5f)
+            AimMove((goal.x - x) * factor, (goal.y - y) * factor);
+        if (std::hypot(center.x - x, center.y - y) > aimRadius(target.y2 - target.y1))
         {
-            float dx = hs.x - cx, dy = hs.y - cy;
-            aimDist = sqrtf(dx * dx + dy * dy);
-            float dt = std::clamp(g_frameDt, 0.001f, 0.05f);
-            float f = 1.f - std::exp(-dt * 26.f);
-            if (aimDist > 1.5f) AimMove(dx * f, dy * f);
-            if (aimDist > 28.f) { g_kaWhy = "travelling to target"; return; }
+            g_kaWhy = "Aligning with target"; return;
         }
     }
-
-    if (g_cfg.kaSwingMode == 2) { g_kaWhy = "aim only (No swing)"; return; }
-
-    // click only when the nearest target is inside attack range
-    if (best->dist > g_cfg.kaAttackRange)
+    if (g_cfg.kaSwingMode == 2) { g_kaWhy = "No swing enabled"; return; }
+    if (chosen->dist > clickRange) { g_kaWhy = "Outside swing distance"; return; }
+    const auto now = GetTickCount64();
+    if (g_cfg.kaFreshAim && now - g_collectedAt > 32)
     {
-        g_kaWhy = "target out of attack range"; return;
+        g_kaWhy = "Waiting for fresh positions"; return;
     }
-
-    static DWORD nextClick = 0, lastClickAt = 0;
-    DWORD now = GetTickCount();
-    if (now < nextClick) { g_kaWhy = "waiting for CPS"; return; }
-    nextClick = now + CpsIntervalMs(g_cfg.kaCpsMin, g_cfg.kaCpsMax);
-    mouse_click();
-
-    g_kaSent++;
-    if (lastClickAt) g_kaDelayMs = (float)(now - lastClickAt);
-    lastClickAt = now;
-    g_kaClicks.push_back(now);
-    while (!g_kaClicks.empty() && now - g_kaClicks.front() > 10000) g_kaClicks.pop_front();
-    g_kaWhy = "swinging at " + best->name;
-
-    static DWORD lastLog = 0;
+    if (now < g_kaStats.next) { g_kaWhy = "Waiting for next swing"; return; }
+    if (g_cfg.kaRateLimit && g_kaStats.capped(g_cfg.kaClicksPerTen))
+    {
+        g_kaWhy = "Ten-second click limit"; return;
+    }
+    g_kaStats.schedule(now, CpsIntervalMs(g_cfg.kaCpsMin, g_cfg.kaCpsMax), g_cfg.kaAttackDelay);
+    // Roll once per scheduled swing. Re-rolling every render frame makes
+    // the configured chance depend on FPS and interrupts tracking.
+    if (g_cfg.kaAirHitChance < 100.f && std::abs(target.headVel.y) > 30.f &&
+        Rand01() * 100.f >= g_cfg.kaAirHitChance)
+    {
+        g_kaWhy = "Air hit chance skipped swing"; return;
+    }
+    const bool sent = mouse_click();
+    g_kaStats.record(now, sent);
+    g_kaWhy = sent ? "Click sent" : "Mouse input failed";
+    static uint64_t lastLog = 0;
     if (now - lastLog > 3000)
     {
         lastLog = now;
-        Log("[nyx] killaura target='%s' dist=%.1f st cand=%d aim=%.1f px",
-            best->name.c_str(), best->dist, nCand, aimDist);
+        Log("[nyx] killaura %s dist=%.1f candidates=%zu clicks10s=%zu failed=%llu",
+            g_kaWhy.c_str(), chosen->dist, count, g_kaStats.recent.size(), g_kaStats.failed);
     }
 }
 
@@ -3105,15 +3113,15 @@ static void RunHitfix()
 }
 
 // -------------------------------------------------------------- movement --
-static float g_origSpeed = -1.f, g_origJump = -1.f;
+// WalkSpeed and Fly live in RunCvMove now - the property/velocity writes
+// they used before are exactly what the bedwars anti-cheat watches.
+static float g_origJump = -1.f;
 static bool g_moveWasOn = false;
 
 static void RunMovement()
 {
-    bool want = (g_cfg.moveSpeedOn || g_cfg.jumpPowerOn || g_cfg.flyOn || g_cfg.spinOn)
+    bool want = (g_cfg.jumpPowerOn || g_cfg.spinOn)
                 && g_mem.IsAttached() && GameFocused();
-    uintptr_t wsO = offsets::Get("Humanoid", "Walkspeed");
-    if (!wsO) wsO = offsets::Get("Humanoid", "WalkSpeed");
     uintptr_t jpO = offsets::Get("Humanoid", "JumpPower");
 
     if (!want)
@@ -3121,14 +3129,11 @@ static void RunMovement()
         if (g_moveWasOn && g_moveHum && g_moveChar)
         {
             bool alive = g_mem.ReadPtr(g_moveHum + OFF("Instance", "Parent")) == g_moveChar;
-            if (alive)
-            {
-                if (g_origSpeed >= 0.f && wsO) g_mem.Write<float>(g_moveHum + wsO, g_origSpeed);
-                if (g_origJump >= 0.f && jpO) g_mem.Write<float>(g_moveHum + jpO, g_origJump);
-            }
+            if (alive && g_origJump >= 0.f && jpO)
+                g_mem.Write<float>(g_moveHum + jpO, g_origJump);
         }
         g_moveWasOn = false;
-        g_origSpeed = g_origJump = -1.f;
+        g_origJump = -1.f;
         return;
     }
     g_moveWasOn = true;
@@ -3137,16 +3142,6 @@ static void RunMovement()
     if (g_mem.ReadPtr(hum + OFF("Instance", "Parent")) != g_moveChar)
     { g_moveHum = 0; return; }
 
-    if (g_cfg.moveSpeedOn && wsO)
-    {
-        if (g_origSpeed < 0.f) g_origSpeed = g_mem.Read<float>(hum + wsO);
-        g_mem.Write<float>(hum + wsO, g_cfg.moveSpeed);
-    }
-    else if (g_origSpeed >= 0.f && wsO)
-    {
-        g_mem.Write<float>(hum + wsO, g_origSpeed);
-        g_origSpeed = -1.f;
-    }
     if (g_cfg.jumpPowerOn && jpO)
     {
         if (g_origJump < 0.f) g_origJump = g_mem.Read<float>(hum + jpO);
@@ -3158,30 +3153,11 @@ static void RunMovement()
         g_origJump = -1.f;
     }
 
-    // fly: hold key -> velocity along HRP look vector (experimental)
-    static bool flyWas = false;
-    bool flyHeld = g_cfg.flyOn && key_down(g_cfg.flyKey);
-    uintptr_t fprim = flyHeld ? LocalHrpPrimitive() : 0;
-    if (flyHeld && fprim)
-    {
-        float rot[9]{};
-        g_mem.Read(fprim + OFF("Primitive", "Rotation"), rot, sizeof(rot));
-        float lx = -rot[2], ly = -rot[5], lz = -rot[8];
-        float ll = sqrtf(lx * lx + ly * ly + lz * lz);
-        if (ll > 0.01f)
-            g_mem.Write<Vec3>(fprim + OFF("Primitive", "AssemblyLinearVelocity"),
-                              { lx / ll * g_cfg.flySpeed, ly / ll * g_cfg.flySpeed, lz / ll * g_cfg.flySpeed });
-        else flyHeld = false;
-    }
-    else if (flyWas && fprim)
-        g_mem.Write<Vec3>(fprim + OFF("Primitive", "AssemblyLinearVelocity"), { 0.f, 0.f, 0.f });
-    flyWas = flyHeld;
-
     // spin: hold key -> angular velocity around the chosen axis
     static bool spinWas = false;
     bool spinHeld = g_cfg.spinOn && key_down(g_cfg.spinKey);
-    uintptr_t sprim = spinHeld ? LocalHrpPrimitive() : 0;
-    if (sprim)
+    uintptr_t sprim = (spinHeld || spinWas) ? LocalHrpPrimitive() : 0;
+    if (spinHeld && sprim)
     {
         float sp = g_cfg.spinSpeed / 57.2958f;
         Vec3 av = g_cfg.spinAxis == 0 ? Vec3{ sp, 0.f, 0.f }
@@ -3189,8 +3165,8 @@ static void RunMovement()
                 : Vec3{ 0.f, sp, 0.f };
         g_mem.Write<Vec3>(sprim + OFF("Primitive", "AssemblyAngularVelocity"), av);
     }
-    else if (spinWas && fprim)
-        g_mem.Write<Vec3>(fprim + OFF("Primitive", "AssemblyAngularVelocity"), { 0.f, 0.f, 0.f });
+    else if (spinWas && sprim)
+        g_mem.Write<Vec3>(sprim + OFF("Primitive", "AssemblyAngularVelocity"), { 0.f, 0.f, 0.f });
     spinWas = spinHeld;
 }
 
@@ -3200,7 +3176,10 @@ static void RunTrigger()
     if (!g_cfg.triggerAssist || !g_mem.IsAttached() || !GameFocused()) return;
     static DWORD lastClick = 0;
     DWORD now = GetTickCount();
-    if (now - lastClick < 120) return;
+    if (now - lastClick < DWORD(1000.f / g_cfg.triggerCps)) return;
+    if (g_cfg.triggerSword && !LocalToolIsSword()) return;
+    const auto local = CachedLocalPos();
+    const auto facing = g_cfg.triggerAngle < 360.f ? LocalFacing() : Vec3{};
     float cx = g_localX, cy = g_localY;
 
     Vec3 eye{};
@@ -3213,7 +3192,11 @@ static void RunTrigger()
     }
     for (auto& p : g_players)
     {
-        if (p.teammate) continue;
+        if (p.teammate || IsWhitelisted(p.playerAddr)) continue;
+        float dx = p.rootWorld.x - local.x, dz = p.rootWorld.z - local.z;
+        if (g_cfg.triggerRange > 0.f &&
+            nyx::ka::distance(dx, p.rootWorld.y - local.y, dz) > g_cfg.triggerRange) continue;
+        if (!nyx::ka::inCone(dx, dz, facing.x, facing.z, g_cfg.triggerAngle)) continue;
         if (cx < p.x1 || cx > p.x2 || cy < p.y1 || cy > p.y2) continue;
         if (wallOn && RayBlockedSamples(eye, { p.rootWorld.x, p.rootWorld.y + 1.f, p.rootWorld.z }) >= 2)
             continue;
@@ -3372,7 +3355,15 @@ static void CvHighJumpOnce(uintptr_t prim, const Vec3& pos, const Vec3& vel)
 
 static void RunCvMove()
 {
-    bool want = g_cfg.cvSpeedOn || g_cfg.cvFlyOn || g_cfg.cvHighJumpOn || g_cfg.cvLongJumpOn;
+    // WalkSpeed + Fly route through the same CatVape paths: a raw
+    // Humanoid.WalkSpeed write is reverted every frame by the bedwars
+    // sprint controller (and is the classic detected write), and a
+    // look-vector velocity fly trips both the ~23 st/s horizontal check
+    // and the ~2.4s air timer. CFrame stepping keeps the replicated
+    // velocity at the game's own speed while position absorbs the rest.
+    bool speedOn = g_cfg.cvSpeedOn || g_cfg.moveSpeedOn;
+    bool flyOn = g_cfg.cvFlyOn || (g_cfg.flyOn && key_down(g_cfg.flyKey));
+    bool want = speedOn || flyOn || g_cfg.cvHighJumpOn || g_cfg.cvLongJumpOn;
     static bool wasOn = false;
     if (!want || !g_mem.IsAttached() || !GameFocused() || g_cfg.menuVisible)
     {
@@ -3394,10 +3385,16 @@ static void RunCvMove()
     bool bw = IsBedWars();
     if (!wasOn) { g_cvLipExempt = now + 100; wasOn = true; }
 
+    // bedwars flags horizontal speed past ~23 st/s - cap the effective
+    // targets only while attached there (full range stays on other games)
+    float speedVal = g_cfg.cvSpeedOn ? g_cfg.cvSpeedVal : g_cfg.moveSpeed;
+    float flyVal = g_cfg.cvFlyOn ? g_cfg.cvFlySpeed : g_cfg.flySpeed;
+    if (bw) { speedVal = std::min(speedVal, 23.f); flyVal = std::min(flyVal, 23.f); }
+
     // damage boost: a health drop means we took knockback - CatVape converts
     // it to a speed boost for 0.3s (0.7s when the impulse was >= 20)
     uintptr_t hum = LocalHumanoid();
-    if (hum && g_cfg.cvSpeedOn && g_cfg.cvSpeedBoost)
+    if (hum && speedOn && g_cfg.cvSpeedBoost)
     {
         float hp = g_mem.Read<float>(hum + OFF("Humanoid", "Health"));
         if (g_cvPrevHp >= 0.f && hp < g_cvPrevHp && hp > 0.f && velo > 0.f)
@@ -3411,10 +3408,10 @@ static void RunCvMove()
 
     // ---------- Speed (CFrame mode; 'Bedwars' mode edits a module
     // constant, impossible externally - CFrame is the default anyway) ----
-    if (g_cfg.cvSpeedOn && moving && !g_cfg.cvFlyOn)
+    if (speedOn && moving && !flyOn)
     {
         float boost = (now < g_cvBoostEnd) ? g_cvBoostSpeed : 0.f;
-        float step = std::max(g_cfg.cvSpeedVal - velo + boost, 0.f) * dt;
+        float step = std::max(speedVal - velo + boost, 0.f) * dt;
         Vec3 dest{ dir.x * step, 0.f, dir.z * step };
         if (g_cfg.cvSpeedWall && !g_occluders.empty() && (dest.x || dest.z))
         {
@@ -3441,7 +3438,7 @@ static void RunCvMove()
     }
 
     // ---------- Fly ----------
-    if (g_cfg.cvFlyOn)
+    if (flyOn)
     {
         int up = key_down(VK_SPACE) ? 1 : 0;
         int down = key_down(VK_LSHIFT) ? -1 : 0;
@@ -3452,7 +3449,7 @@ static void RunCvMove()
         float osc = fmod(sec, 0.4) < 0.2 ? -1.f : 1.f;
         float mass = 1.5f + (bw ? 6.f : 0.f) * osc + (up + down) * g_cfg.cvFlyVert;
 
-        float step = std::max(g_cfg.cvFlySpeed - velo, 0.f) * dt;
+        float step = std::max(flyVal - velo, 0.f) * dt;
         Vec3 dest{ dir.x * step, 0.f, dir.z * step };
         if (g_cfg.cvFlyWall && !g_occluders.empty() && (dest.x || dest.z))
         {
@@ -3548,11 +3545,11 @@ static void RunCvMove()
 // (place blocks does the same on RMB at Block CPS).
 static void RunAutoClicker()
 {
-    if (!g_cfg.cvAcOn || !g_mem.IsAttached() || !GameFocused() || g_cfg.menuVisible)
+    if ((!g_cfg.cvAcOn && !g_cfg.fastPlace) || !g_mem.IsAttached() || !GameFocused() || g_cfg.menuVisible)
         return;
     static DWORD nextL = 0, nextR = 0;
     DWORD now = GetTickCount();
-    if (key_down(VK_LBUTTON))
+    if (g_cfg.cvAcOn && !g_killauraActive && key_down(VK_LBUTTON))
     {
         if (now >= nextL)
         {
@@ -3561,7 +3558,7 @@ static void RunAutoClicker()
         }
     }
     else nextL = 0;
-    if (g_cfg.cvAcBlocks && key_down(VK_RBUTTON))
+    if ((g_cfg.fastPlace || (g_cfg.cvAcOn && g_cfg.cvAcBlocks)) && key_down(VK_RBUTTON))
     {
         if (now >= nextR)
         {
@@ -4360,14 +4357,16 @@ static void RunAutoCollect()
     Vec3 lp = CachedLocalPos();
     for (auto& e : g_objEsp)
     {
-        if (strncmp(e.label, "METAL", 5) != 0 && strncmp(e.label, "BEE", 3) != 0 &&
-            strncmp(e.label, "CRIT", 4) != 0 && strncmp(e.label, "VITALITY", 8) != 0)
-            continue;
+        const bool wanted = (g_cfg.collectMetal && !strcmp(e.label, "METAL")) ||
+            (g_cfg.collectBees && !strcmp(e.label, "BEE")) ||
+            (g_cfg.collectStars && (!strcmp(e.label, "CRIT STAR") || !strcmp(e.label, "VITALITY")));
+        if (!wanted) continue;
         Vec3 p = Instance::PartPosition(e.part);
         float dx = p.x - lp.x, dy = p.y - lp.y, dz = p.z - lp.z;
         if (dx * dx + dy * dy + dz * dz > 64.f) continue; // 8 studs
-        keybd_event('E', 0, 0, 0);
-        keybd_event('E', 0, KEYEVENTF_KEYUP, 0);
+        const BYTE prompt = static_cast<BYTE>(g_cfg.collectKey);
+        keybd_event(prompt, 0, 0, 0);
+        keybd_event(prompt, 0, KEYEVENTF_KEYUP, 0);
         nextPress = now + 350;
         break;
     }
@@ -4474,7 +4473,7 @@ static void DrawIntel(ImDrawList* dl)
     for (auto& p : g_players)
     {
         if (p.isNpc) continue;
-        float y = p.y1 - 4.f;
+        float y = EspLabelStack(p);
         if (g_cfg.mxPearlAlert && ToLower(p.tool).find("pearl") != std::string::npos)
         {
             const char* t = "PEARL";
@@ -4956,10 +4955,8 @@ static void CatCombat(const NyxPalette& p)
         ImGui::Spacing();
     }
 
-    if (NyxModuleRow("HitregAdjuster", &g_cfg.hitfixEnabled, p,
-            { nullptr, nullptr, g_cfg.hitfixEnabled ? "waiting" : nullptr,
-              "Your sword lands a few more hits. The game allows about 34 "
-              "every 10 seconds; this raises it to your number." }))
+    if (NyxModuleRow("HitFix", &g_cfg.hitfixEnabled, p,
+            { nullptr, nullptr, nullptr, "Configure manual swing correction." }))
     {
         NyxSliderFloat("Freeze ms", &g_cfg.hitfixMs, 40.f, 250.f, "%.0f ms");
         NyxSliderFloat("Target burst", &g_cfg.hitfixMult, 1.f, 5.f, "%.1fx");
@@ -5051,16 +5048,19 @@ static void CatBlatant(const NyxPalette& p)
         if (g_cfg.killauraEnabled)
         {
             ImGui::TextDisabled("[i] killaura: %llu sent, %d clicks (last 10s), delay %.0f ms",
-                (unsigned long long)g_kaSent, (int)g_kaClicks.size(), g_kaDelayMs);
+                (unsigned long long)g_kaStats.sent, (int)g_kaStats.recent.size(), (double)g_kaStats.delay);
             if (!g_kaWhy.empty()) ImGui::TextDisabled("killaura: %s", g_kaWhy.c_str());
         }
         ImGui::Spacing();
     }
 
     if (NyxModuleRow("Fly", &g_cfg.flyOn, p,
-            { &g_cfg.flyKey, VkName, nullptr, "Experimental cframe fly." }))
+            { &g_cfg.flyKey, VkName, nullptr,
+              "CatVape fly - hold the key, WASD + Space/Shift to move." }))
     {
         NyxSliderFloat("Fly speed", &g_cfg.flySpeed, 5.f, 200.f, "%.0f");
+        ImGui::TextDisabled("Anti-cheat safe: capped at 23 st/s in BedWars;");
+        ImGui::TextDisabled("gravity-cancel mass trick + TP down fallback.");
         ImGui::Spacing();
     }
 
@@ -5083,9 +5083,13 @@ static void CatBlatant(const NyxPalette& p)
         ImGui::Spacing();
     }
 
-    if (NyxModuleRow("WalkSpeed", &g_cfg.moveSpeedOn, p))
+    if (NyxModuleRow("WalkSpeed", &g_cfg.moveSpeedOn, p,
+            { nullptr, nullptr, nullptr,
+              "CFrame-stepped speed - a raw WalkSpeed write is what the "
+              "anti-cheat watches for." }))
     {
         NyxSliderFloat("Walkspeed", &g_cfg.moveSpeed, 16.f, 100.f, "%.0f");
+        ImGui::TextDisabled("Anti-cheat safe: capped at 23 st/s in BedWars.");
         ImGui::Spacing();
     }
 
@@ -5728,6 +5732,7 @@ static void CatSettings(const NyxPalette& p)
 
     if (NyxModuleRow("Menu", nullptr, p))
     {
+        if (NyxButton("Floating panel menu")) { g_cfg.uiLayout = 1; g_nyxSearch[0] = 0; }
         if (NyxMatches("View changelog") && NyxButton("View changelog"))
         {
             g_nyxSearch[0] = 0;
@@ -5839,6 +5844,7 @@ static void CatSettings(const NyxPalette& p)
         ImGui::Spacing();
     }
 
+#ifndef NYX_EXTERNAL_ONLY
     if (NyxModuleRow("Hybrid", &g_cfg.mxHybrid, p,
             { nullptr, nullptr, hybrid::Active() ? "ACTIVE" : nullptr,
               "Maps NyxInternal.dll into Roblox (manual map)." }))
@@ -5859,6 +5865,7 @@ static void CatSettings(const NyxPalette& p)
         ImGui::Spacing();
     }
 
+#endif
     if (NyxModuleRow("Save / Load", nullptr, p))
     {
         ImGui::TextDisabled("Profiles are stored in the config folder beside the app.");
@@ -6236,6 +6243,21 @@ static void DrawMenu(const NyxPalette& p)
         Log("[nyx] menu draw open=%d alpha=%.3f", (int)open, alpha);
     s_lastLogA = alpha;
     if (alpha <= 0.f) return;
+    if (g_cfg.uiLayout == 1)
+    {
+        auto& live = nyx::minui::live;
+        live.connected = g_mem.IsAttached() && sdk::Get().localPlayer;
+        live.reason = g_kaWhy.c_str();
+        live.clicks = &g_kaStats;
+        live.players.clear();
+        for (const auto& player : g_players) live.players.push_back(player.name);
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+        if (!open) ImGui::PushItemFlag(ImGuiItemFlags_Disabled, true);
+        nyx::minui::Draw();
+        if (!open) ImGui::PopItemFlag();
+        ImGui::PopStyleVar();
+        return;
+    }
     if (open) s_changes.OnOpen();
 
     const bool searching = NyxSearchActive();
@@ -6386,6 +6408,7 @@ bool Overlay::Create(HINSTANCE inst)
         ImGuiIO& io0 = ImGui::GetIO();
         ImFont* mainFont = io0.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 16.0f);
         if (!mainFont) io0.Fonts->AddFontDefault();
+        else nyx::minui::menuFont = io0.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeui.ttf", 19.0f);
         g_nyxFontBold = io0.Fonts->AddFontFromFileTTF("C:\\Windows\\Fonts\\segoeuib.ttf", 16.0f);
         io0.Fonts->Build();
     }
@@ -6477,6 +6500,7 @@ void Overlay::Run()
             }
         }
 
+#ifndef NYX_EXTERNAL_ONLY
         // minexe 'Hybrid Mode': keep the in-process payload injected while
         // enabled; Active() watches its heartbeat on the shared channel
         {
@@ -6513,6 +6537,7 @@ void Overlay::Run()
             }
         }
 
+#endif
         bool focused = GameFocused();
 
         bool justRebound = g_nyxJustRebound;
@@ -6627,18 +6652,21 @@ void Overlay::Run()
             }
 
             static DWORD lastCollect = 0;
-            if (focused && GetTickCount() - lastCollect > 16)
+            if (!focused) g_collectedAt = 0;
+            if (focused && (GetTickCount() - lastCollect > 16 || !g_collectedAt))
             {
                 lastCollect = GetTickCount();
                 CollectPlayers();
+                g_collectedAt = GetTickCount64();
             }
 
-            if (focused && g_cfg.objEsp)
+            if (focused && (g_cfg.objEsp || g_cfg.mxAutoCollect || g_cfg.mxBedAlarm ||
+                             g_cfg.mxBedDefense || g_cfg.mxCyclerNotify || g_cfg.mxCounter))
             {
                 static DWORD lastObjScan = 0, lastDropScan = 0;
                 DWORD now = GetTickCount();
                 if (now - lastObjScan > 4000) { lastObjScan = now; ScanObjectEsp(); }
-                if (now - lastDropScan > 2500) { lastDropScan = now; ScanItemDrops(); }
+                if (g_cfg.objEsp && g_cfg.espDrops && now - lastDropScan > 2500) { lastDropScan = now; ScanItemDrops(); }
             }
 
             static DWORD lastStat = 0;
@@ -6667,6 +6695,7 @@ void Overlay::Run()
         }
         else
         {
+            g_collectedAt = 0;
             g_players.clear();
             g_cache.clear();
             g_npcs.clear();
@@ -6691,6 +6720,15 @@ void Overlay::Run()
 
         if (g_mem.IsAttached()) TickHitboxBursts(false);
 
+        g_kaStats.expire(GetTickCount64());
+        if (!g_mem.IsAttached() || !g_cfg.killauraEnabled)
+        {
+            g_kaBind = {};
+            g_kaWhy.clear();
+            if (!g_mem.IsAttached() && (g_kaStats.sent || g_kaStats.failed || g_kaStats.next))
+                g_kaStats = {};
+        }
+        if (!focused || g_cfg.menuVisible) g_killauraActive = false;
         if (focused)
         {
             RunHitbox();
@@ -6701,8 +6739,9 @@ void Overlay::Run()
                 RunKillaura();
                 RunAutoClicker();
                 if (!g_killauraActive) RunAimbot();
+                else { g_aimbotActive = g_aimbotHadTarget = g_aimRayValid = false; }
                 RunHitfix();
-                RunTrigger();
+                if (!g_killauraActive) RunTrigger();
             }
             RunMovement();
             RunCvMove();
@@ -6810,9 +6849,12 @@ void Overlay::Run()
 
         const auto menuPalette = CurrentPalette();
         DrawMenu(menuPalette);
-        DrawKeybindList(menuPalette);
-        DrawModuleList(bg, menuPalette);
-        DrawInfoBar(bg);
+        if (!g_cfg.menuVisible || g_cfg.uiLayout == 0)
+        {
+            DrawKeybindList(menuPalette);
+            DrawModuleList(bg, menuPalette);
+            DrawInfoBar(bg);
+        }
 
         ImGui::Render();
         const float clear[4] = { 0.f, 0.f, 0.f, 0.f };
@@ -6832,7 +6874,7 @@ void Overlay::Run()
 
         // minexe 'Overlay FPS': cap while the menu is closed; 'Menu at
         // refresh rate' leaves it uncapped while the menu is open
-        double capMs = (g_cfg.menuVisible && g_cfg.mxMenuRefresh)
+        double capMs = (g_cfg.uiUncap || (g_cfg.menuVisible && g_cfg.mxMenuRefresh))
             ? 0.0 : 1000.0 / std::clamp(g_cfg.mxOverlayFps, 30, 500);
         if (capMs > 0.0)
         {
