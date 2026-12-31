@@ -163,18 +163,27 @@ namespace offsets
         return true;
     }
 
-    static bool fetchExact(const std::string& v)
+    // Network reads must run with the mutex released - holding it across a
+    // multi-second timeout froze the render thread in Get() every fetch.
+    static std::string getUnlocked(std::unique_lock<std::mutex>& lock, const std::string& url)
     {
-        if (tryData(http::Get("https://rbxoffsets.com/api/v1/windows/offsets/" + v + "/verified/offsets.hpp"), v)) return true;
-        if (tryData(http::Get("https://rbxoffsets.com/api/v1/windows/offsets/" + v + "/final/offsets.hpp"), v)) return true;
-        if (tryData(http::Get("https://offsets.imtheo.lol/" + v + "/offsets.hpp"), v)) return true;
-        if (tryData(http::Get("https://offsets.imtheo.lol/" + v + "/Offsets.cs"), v)) return true;
+        lock.unlock();
+        std::string out = http::Get(url);
+        lock.lock();
+        return out;
+    }
+
+    static bool fetchExact(std::unique_lock<std::mutex>& lock, const std::string v)
+    {
+        if (tryData(getUnlocked(lock, "https://rbxoffsets.com/api/v1/windows/offsets/" + v + "/verified/offsets.hpp"), v)) return true;
+        if (tryData(getUnlocked(lock, "https://rbxoffsets.com/api/v1/windows/offsets/" + v + "/final/offsets.hpp"), v)) return true;
+        if (tryData(getUnlocked(lock, "https://offsets.imtheo.lol/" + v + "/offsets.hpp"), v)) return true;
+        if (tryData(getUnlocked(lock, "https://offsets.imtheo.lol/" + v + "/Offsets.cs"), v)) return true;
         return false;
     }
 
-    bool Fetch()
+    static bool fetchInner(std::unique_lock<std::mutex>& lock)
     {
-        std::lock_guard<std::mutex> lock(mtx);
         if (ready) return true;
 
         // bootstrapper-pinned channels run a different build than LIVE - when
@@ -193,8 +202,8 @@ namespace offsets
                 }
             }
 
-            if (fetchExact(clientHint)) return true;
-            if (tryData(http::Get("https://raw.githubusercontent.com/nyxv4/airjugglersexternal/main/Offsets.cs"), clientHint)) return true;
+            if (fetchExact(lock, clientHint)) return true;
+            if (tryData(getUnlocked(lock, "https://raw.githubusercontent.com/nyxv4/airjugglersexternal/main/Offsets.cs"), clientHint)) return true;
             return false;
         }
 
@@ -202,7 +211,7 @@ namespace offsets
         // we trust for the essentials; the old code accepted a stale cached
         // dump before even asking which client version it was for.
         fetchedVersion.clear();
-        std::string latest = http::Get("https://rbxoffsets.com/api/v1/windows/offsets");
+        std::string latest = getUnlocked(lock, "https://rbxoffsets.com/api/v1/windows/offsets");
         if (!latest.empty())
         {
             std::smatch vm;
@@ -217,19 +226,19 @@ namespace offsets
         if (!fetchedVersion.empty())
         {
             // verified tier is the rbxoffsets dump the API advertises
-            if (tryData(http::Get(
+            if (tryData(getUnlocked(lock,
                     "https://rbxoffsets.com/api/v1/windows/offsets/" + fetchedVersion +
                     "/verified/offsets.hpp"), fetchedVersion))
                 return true;
             // some versions only expose the "final" alias
-            if (tryData(http::Get(
+            if (tryData(getUnlocked(lock,
                     "https://rbxoffsets.com/api/v1/windows/offsets/" + fetchedVersion +
                     "/final/offsets.hpp"), fetchedVersion))
                 return true;
         }
 
         // Static alias, useful when the JSON list is blocked but the dump is not
-        if (tryData(http::Get(
+        if (tryData(getUnlocked(lock,
                 "https://rbxoffsets.com/api/v1/windows/offsets/latest/verified/offsets.hpp"),
                 fetchedVersion))
             return true;
@@ -255,10 +264,10 @@ namespace offsets
         // Version mirror -> theo archive for that exact version. Useful when
         // the rbxoffsets JSON list is blocked but the archive is not.
         {
-            std::string raw = http::Get("https://raw.githubusercontent.com/NtReadVirtualMemory/Roblox-Offsets-Website/main/version");
+            std::string raw = getUnlocked(lock, "https://raw.githubusercontent.com/NtReadVirtualMemory/Roblox-Offsets-Website/main/version");
             std::string v;
             for (char c : raw) if (c >= 33 && c <= 126) v += c;
-            if (v.rfind("version-", 0) == 0 && fetchExact(v)) return true;
+            if (v.rfind("version-", 0) == 0 && fetchExact(lock, v)) return true;
         }
 
         // Legacy .cs cache from the old loader. Last resort only - it may be
@@ -275,10 +284,27 @@ namespace offsets
 
         // Last resort: snapshot vendored in the repo - survives every
         // upstream source being down at once.
-        if (tryData(http::Get("https://raw.githubusercontent.com/nyxv4/airjugglersexternal/main/Offsets.cs")))
+        if (tryData(getUnlocked(lock, "https://raw.githubusercontent.com/nyxv4/airjugglersexternal/main/Offsets.cs")))
             return true;
 
         return false;
+    }
+
+    bool Fetch()
+    {
+        std::unique_lock<std::mutex> lock(mtx);
+        bool ok = fetchInner(lock);
+        // the lock is dropped around each request, so a late client hint can
+        // land mid-fetch - never keep a dump that mismatches the attached build
+        if (ok && !clientHint.empty() && version != clientHint)
+        {
+            ready = false;
+            table.clear();
+            overrides.clear();
+            version = "unknown";
+            return false;
+        }
+        return ok;
     }
 
     void Invalidate()

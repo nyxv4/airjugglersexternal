@@ -439,7 +439,7 @@ static void RefreshPlayer(CachedPlayer& cp, const Instance& p)
     cp.forcefield = false;
     cp.tool.clear();
     cp.armor.clear();
-    cp.refreshAt = GetTickCount() + 500;
+    cp.refreshAt = GetTickCount() + 500 + (DWORD)((p.addr >> 4) % 200);
 
     Instance ch(cp.character);
     if (!ch) return;
