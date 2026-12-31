@@ -6402,7 +6402,7 @@ bool Overlay::Create(HINSTANCE inst)
     WNDCLASSEXW wc{ sizeof(wc) };
     wc.lpfnWndProc = WndProc;
     wc.hInstance = inst;
-    wc.lpszClassName = L"NYXOverlay";
+    wc.lpszClassName = L"AppOverlayWnd";
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
     {
@@ -6412,7 +6412,7 @@ bool Overlay::Create(HINSTANCE inst)
 
     hwnd = CreateWindowExW(
         WS_EX_LAYERED | nyx::ui::passiveStyles | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-        wc.lpszClassName, L"NYX", WS_POPUP,
+        wc.lpszClassName, L"", WS_POPUP,
         0, 0, sw, sh, nullptr, nullptr, inst, nullptr);
     if (!hwnd) return false;
 

@@ -79,7 +79,7 @@ bool Memory::Attach(const wchar_t* processName)
     bool openedAny = false, readableAny = false;
     for (auto& c : cands)
     {
-        HANDLE h = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_VM_OPERATION | PROCESS_QUERY_INFORMATION, FALSE, c.pid);
+        HANDLE h = OpenProcess(PROCESS_VM_READ | PROCESS_VM_WRITE | PROCESS_QUERY_INFORMATION, FALSE, c.pid);
         if (!h) continue;
         openedAny = true;
         uintptr_t b = CandidateBase(h, c.pid);
