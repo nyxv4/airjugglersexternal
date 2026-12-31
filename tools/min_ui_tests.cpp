@@ -20,13 +20,19 @@ static void testProfiles()
     const fs::path dir = fs::current_path() / ("nyx-min-ui-test-" + std::to_string(GetCurrentProcessId()));
     assert(fs::create_directory(dir));
     const auto path = dir / "test.cfg";
-    std::ofstream(path) << "ka_swingrange=16\nka_attackrange=12.5\nkillaura_key=75\n";
+    std::ofstream(path) << "ka_swingrange=16\nka_attackrange=12.5\nkillaura_key=75\n"
+                           "pe_silent=1\npf_silent.fov=222\npi_key.trigger=70\n"
+                           "min_panel_1=250 90 5\n";
     g_cfg.kaFreshAim = g_cfg.kaRateLimit = true;
     g_cfg.kaTargetPlayers = false;
     assert(config::Load(path));
     assert(g_cfg.uiLayout == 1 && g_cfg.kaSwingRange == 16 && g_cfg.kaAttackRange == 12.5f);
     assert(g_cfg.kaTargetPlayers && !g_cfg.kaFreshAim && !g_cfg.kaRateLimit);
     assert(g_cfg.kaSwingLimit == 0 && g_cfg.kaAttackDelay == 0 && g_cfg.kaClicksPerTen == 35);
+    assert(g_cfg.uiPreviewOn["silent"] && g_cfg.uiPreviewFloats["silent.fov"] == 222.f);
+    assert(g_cfg.uiPreviewInts["key.trigger"] == 'F');
+    assert(g_cfg.minPanelPos[1][0] == 250.f && g_cfg.minPanelPos[1][1] == 90.f);
+    assert(g_cfg.minPanelFlags[1] == 5);
 
     g_cfg.uiLayout = 0;
     g_cfg.kaSwingLimit = 10;
@@ -48,7 +54,14 @@ static void testProfiles()
     g_cfg.collectKey = 'F';
     g_cfg.espKitRender = g_cfg.espHitFlash = g_cfg.uiUncap = true;
     g_cfg.espDrops = g_cfg.espCrops = g_cfg.espGenerators = false;
+    g_cfg.uiPreviewOn["silent"] = true;
+    g_cfg.uiPreviewFloats["silent.fov"] = 222.f;
+    g_cfg.uiPreviewInts["key.trigger"] = 'F';
+    g_cfg.minPanelPos[1][0] = 250.f;
+    g_cfg.minPanelPos[1][1] = 90.f;
+    g_cfg.minPanelFlags[1] = 5;
     assert(config::Save(path));
+    assert(!fs::exists(path.wstring() + L".tmp"));
     g_cfg = Settings{};
     assert(config::Load(path));
     assert(g_cfg.uiLayout == 0 && g_cfg.kaSwingRange == 16 && g_cfg.kaAttackRange == 12.5f);
@@ -61,12 +74,18 @@ static void testProfiles()
     assert(!g_cfg.collectMetal && !g_cfg.collectStars && !g_cfg.collectBees && g_cfg.collectKey == 'F');
     assert(g_cfg.espKitRender && g_cfg.espHitFlash && g_cfg.uiUncap);
     assert(!g_cfg.espDrops && !g_cfg.espCrops && !g_cfg.espGenerators);
+    assert(g_cfg.uiPreviewOn["silent"] && g_cfg.uiPreviewFloats["silent.fov"] == 222.f);
+    assert(g_cfg.uiPreviewInts["key.trigger"] == 'F');
+    assert(g_cfg.minPanelPos[1][0] == 250.f && g_cfg.minPanelFlags[1] == 5);
 
     std::ofstream(path) << "ka_swinglimit=500\nka_attackdelay=nan\nka_clicksperten=-5\n"
-                           "projectile_part=99\ntrigger_cps=invalid\n";
+                           "projectile_part=99\ntrigger_cps=invalid\n"
+                           "pf_bad=nan\npi_key=abc\nmin_panel_2=invalid\n";
     assert(config::Load(path));
     assert(g_cfg.kaSwingLimit == 30 && g_cfg.kaAttackDelay == 0 && g_cfg.kaClicksPerTen == 1);
     assert(g_cfg.projectilePart == 3 && g_cfg.triggerCps == Settings{}.triggerCps);
+    assert(g_cfg.uiPreviewOn.empty() && g_cfg.uiPreviewFloats.empty() && g_cfg.uiPreviewInts.empty());
+    assert(g_cfg.minPanelFlags[2] == 1);
     fs::remove(path);
     fs::remove(dir);
     std::puts("PASS  legacy profile defaults, new fields and invalid values");
@@ -111,43 +130,43 @@ static void testMenu()
     auto& combat = state.panels[shell::index(Category::Combat)];
     auto& blatant = state.panels[shell::index(Category::Blatant)];
     frame(4);
-    assert(controlScale == 1 && combat.content == 9 * 40 && blatant.content == 8 * 40);
+    assert(controlScale == 1 && combat.content == 9 * 34 && blatant.content == 8 * 34);
 
-    const float x = combat.origin.x, y = combat.origin.y + 37;
-    mouse(x + 64, y + 20);
-    assert(g_cfg.aimbotEnabled && combat.content == 360);
-    mouse(x + 64, y + 20, ImGuiMouseButton_Right);
-    assert(g_cfg.aimbotEnabled && combat.content > 360);
-    mouse(x + 110, y + 40 + 38);
+    const float x = combat.origin.x, y = combat.origin.y + 34;
+    mouse(x + 64, y + 17);
+    assert(g_cfg.aimbotEnabled && combat.content == 306);
+    mouse(x + 64, y + 17, ImGuiMouseButton_Right);
+    assert(g_cfg.aimbotEnabled && combat.content > 306);
+    mouse(x + 95, y + 34 + 29);
     assert(g_cfg.aimbotRange == 103 && g_cfg.aimbotRangeCheck);
-    mouse(x + 200, y + 20);
-    assert(g_cfg.aimbotEnabled && combat.content == 360);
+    mouse(x + 170, y + 17);
+    assert(g_cfg.aimbotEnabled && combat.content == 306);
 
-    mouse(x + 173, y + 20);
+    mouse(x + 145, y + 17);
     key(ImGuiKey_J);
     assert(g_cfg.aimbotKey == 'J' && g_nyxJustRebound);
-    mouse(x + 173, y + 20);
+    mouse(x + 145, y + 17);
     key(ImGuiKey_Escape);
     assert(g_cfg.aimbotKey == 'J');
-    mouse(x + 173, y + 20);
+    mouse(x + 145, y + 17);
     key(ImGuiKey_Delete);
     assert(!g_cfg.aimbotKey && g_cfg.aimbotEnabled);
 
-    const float kx = blatant.origin.x, ky = blatant.origin.y + 37 + 4 * 40;
-    mouse(kx + 70, ky + 20, ImGuiMouseButton_Right);
-    assert(!g_cfg.killauraEnabled && blatant.content > 8 * 40);
-    mouse(kx + 41, ky + 40 + 4 * 50 + 38);
+    const float kx = blatant.origin.x, ky = blatant.origin.y + 34 + 4 * 34;
+    mouse(kx + 70, ky + 17, ImGuiMouseButton_Right);
+    assert(!g_cfg.killauraEnabled && blatant.content > 8 * 34);
+    mouse(kx + 37, ky + 34 + 4 * 42 + 29);
     assert(g_cfg.kaAttackDelay == .25f);
-    mouse(kx + 200, ky + 20);
-    assert(blatant.content == 8 * 40);
+    mouse(kx + 170, ky + 17);
+    assert(blatant.content == 8 * 34);
     std::puts("PASS  independent toggle, row expansion, sliders and key capture");
 
     mouse(900, 60);
     io.AddInputCharactersUTF8("aImAsSiSt");
     frame(4);
-    assert(NyxSearchActive() && combat.content == 40 && blatant.content == 0);
-    mouse(1053, 60);
-    assert(!NyxSearchActive() && combat.content == 360 && blatant.content == 320);
+    assert(NyxSearchActive() && combat.content == 34 && blatant.content == 0);
+    mouse(1037, 60);
+    assert(!NyxSearchActive() && combat.content == 306 && blatant.content == 272);
     mouse(65, 150);
     assert(!combat.shown);
     mouse(65, 150);
@@ -161,17 +180,23 @@ static void testMenu()
     io.AddMouseButtonEvent(0, false);
     frame(2);
     assert(combat.moved && combat.origin.x != x);
-    mouse(212, 112, ImGuiMouseButton_Right);
-    assert(!combat.moved && combat.origin.x == x && combat.origin.y == y - 37);
-    io.DisplaySize = {1280, 720};
-    frame(4);
-    assert(controlScale < 1.f);
-    for (const char* name : shell::names)
+    frame();
+    assert(g_cfg.minPanelPos[1][0] == combat.origin.x && (g_cfg.minPanelFlags[1] & 4));
+    mouse(186, 112, ImGuiMouseButton_Right);
+    assert(!combat.moved && combat.origin.x == x && combat.origin.y == y - 34);
+    assert(!(g_cfg.minPanelFlags[1] & 4));
+    for (const ImVec2 size : { ImVec2(1280, 720), ImVec2(1920, 1080), ImVec2(2560, 1440) })
     {
-        ImGuiWindow* win = ImGui::FindWindowByName((std::string("##min_") + name).c_str());
-        assert(win && win->Pos.x >= 0 && win->Pos.y >= 0);
-        assert(win->Pos.x + win->Size.x <= io.DisplaySize.x);
-        assert(win->Pos.y + win->Size.y <= io.DisplaySize.y);
+        io.DisplaySize = size;
+        frame(4);
+        if (size.x < 1360) assert(controlScale < 1.f);
+        for (const char* name : shell::names)
+        {
+            ImGuiWindow* win = ImGui::FindWindowByName((std::string("##min_") + name).c_str());
+            assert(win && win->Pos.x >= 0 && win->Pos.y >= 0);
+            assert(win->Pos.x + win->Size.x <= io.DisplaySize.x);
+            assert(win->Pos.y + win->Size.y <= io.DisplaySize.y);
+        }
     }
     std::puts("PASS  mixed-case search, clear, hide, drag, reset and resize");
 }

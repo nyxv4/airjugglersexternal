@@ -172,7 +172,7 @@ inline bool Row(const char* label, bool* enabled = nullptr, const char* tip = nu
     const int frame = ImGui::GetFrameCount();
     const bool interactive = available && !(GImGui->CurrentItemFlags & ImGuiItemFlags_Disabled);
     const ImVec2 p = ImGui::GetCursorScreenPos();
-    const float w = width(), h = size(40), right = p.x + w, cy = p.y + h * .5f;
+    const float w = width(), h = size(34), right = p.x + w, cy = p.y + h * .5f;
     ImGuiStorage* state = ImGui::GetStateStorage();
     bool expanded = available && state->GetBool(id);
     bool pressed = ImGui::InvisibleButton(label, {w, h});
@@ -214,7 +214,7 @@ inline bool Row(const char* label, bool* enabled = nullptr, const char* tip = nu
     const ImU32 fg = active ? IM_COL32_WHITE : (!available ? dim : (enabled ? text : IM_COL32(211, 215, 232, 255)));
     float stop = right - size(31);
     if (!available) status = nullptr;
-    else if (bind && (*key || hov))
+    else if (bind)
     {
         const bool armed = capture.id == id;
         ImVec2 a{chipL, cy - size(10.5f)}, b{right - size(36), cy + size(10.5f)};
@@ -228,7 +228,7 @@ inline bool Row(const char* label, bool* enabled = nullptr, const char* tip = nu
         }
         else
         {
-            // Unbound shortcut marker, shown when the row is hovered.
+            // Unbound shortcut marker.
             const float x = (a.x + b.x) * .5f;
             dl->AddRect({x - size(5), cy - size(3)}, {x + size(3), cy + size(5)},
                         ImGui::GetColorU32(ink), size(2));
@@ -276,15 +276,29 @@ inline bool Slider(const char* label, float* v, float lo, float hi, const char* 
     if (ImGui::GetCurrentWindow()->SkipItems) return false;
     const ImVec2 p = ImGui::GetCursorScreenPos();
     const float w = width(), left = p.x + size(10), right = p.x + w - size(10);
-    const float cy = p.y + size(38), start = left + size(8), end = right - size(8);
-    ImGui::InvisibleButton(label, {w, size(50)});
-    const bool held = ImGui::IsItemActive();
+    const float cy = p.y + size(29), start = left + size(8), end = right - size(8);
+    ImGui::InvisibleButton(label, {w, size(42)});
+    const bool held = ImGui::IsItemActive() ||
+        (ImGui::IsItemHovered() && ImGui::IsMouseDown(ImGuiMouseButton_Left));
     bool changed = false;
     if (held && hi > lo && end > start)
     {
         const float t = std::clamp((ImGui::GetIO().MousePos.x - start) / (end - start), 0.f, 1.f);
-        const float power = std::pow(10.f, (float)std::clamp(ImParseFormatPrecision(fmt, 2), 0, 6));
+        int precision = 2;
+        if (fmt)
+        {
+            for (const char* p = fmt; p[0] && p[1]; ++p)
+            {
+                if (p[0] == '%' && p[1] == '.' && p[2] >= '0' && p[2] <= '9')
+                {
+                    precision = p[2] - '0';
+                    break;
+                }
+            }
+        }
+        const float power = std::pow(10.f, (float)std::clamp(precision, 0, 6));
         const float value = std::clamp(std::round((lo + t * (hi - lo)) * power) / power, lo, hi);
+
         if (*v != value) { *v = value; changed = true; ImGui::MarkItemEdited(ImGui::GetItemID()); }
     }
     if (!ImGui::IsItemVisible()) return changed;
@@ -293,8 +307,8 @@ inline bool Slider(const char* label, float* v, float lo, float hi, const char* 
     NyxStripId(label, name, sizeof(name));
     std::snprintf(value, sizeof(value), fmt, *v);
     const float x = right - measure(value, fontPx(11));
-    line(left, x - size(6), p.y + size(17), fontPx(11), dim, name);
-    line(x, right, p.y + size(17), fontPx(11), dim, value);
+    line(left, x - size(6), p.y + size(14), fontPx(11), dim, name);
+    line(x, right, p.y + size(14), fontPx(11), dim, value);
     const float t = hi > lo && std::isfinite(*v) ? std::clamp((*v - lo) / (hi - lo), 0.f, 1.f) : 0.f;
     const float knob = start + t * (end - start);
     ImDrawList* dl = ImGui::GetWindowDrawList();
@@ -327,6 +341,60 @@ inline bool Switch(const char* label, bool* v)
                       ImGui::GetColorU32(*v ? blue : off), size(6));
     dl->AddCircleFilled({right - size(*v ? 6.f : 16.f), cy}, size(4), ImGui::GetColorU32(panel));
     return clicked;
+}
+
+inline bool Color(const char* label, float* hue)
+{
+    using namespace control;
+    if (!hue || ImGui::GetCurrentWindow()->SkipItems) return false;
+    ImGui::PushID(label);
+    const ImVec2 p = ImGui::GetCursorScreenPos();
+    const float w = width(), left = p.x + size(10), right = p.x + w - size(10);
+    ImGui::InvisibleButton("##label", {w, size(30)});
+    const bool hov = ImGui::IsItemHovered();
+    if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    *hue = std::clamp(std::isfinite(*hue) ? *hue : .66f, 0.f, 1.f);
+    float r = 0.f, g = 0.f, b = 0.f;
+    ImGui::ColorConvertHSVtoRGB(*hue, .72f, .95f, r, g, b);
+    const ImVec2 sp{right - size(24), p.y + size(7)};
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    char name[120];
+    NyxStripId(label, name, sizeof(name));
+    line(p.x + size(12), right - size(32), p.y + size(15), fontPx(), text, name);
+    dl->AddRect({sp.x - size(5), sp.y + size(2)}, {sp.x, sp.y + size(13)},
+                ImGui::GetColorU32(muted), size(2));
+    dl->AddRectFilled({sp.x + size(5), sp.y}, {sp.x + size(24), sp.y + size(15)},
+                      IM_COL32((int)(r * 255.f), (int)(g * 255.f), (int)(b * 255.f), 255), size(3));
+    ImVec2 q = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("##hue", {w, size(24)});
+    const bool held = ImGui::IsItemActive();
+    bool changed = false;
+    if (held)
+    {
+        const float t = std::clamp((ImGui::GetIO().MousePos.x - left) / std::max(1.f, right - left), 0.f, 1.f);
+        if (*hue != t) { *hue = t; changed = true; ImGui::MarkItemEdited(ImGui::GetItemID()); }
+    }
+    if (ImGui::IsItemVisible())
+    {
+        if (held || ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeEW);
+        const float y = q.y + size(11);
+        for (int i = 0; i < 6; ++i)
+        {
+            float r0, g0, b0, r1, g1, b1;
+            ImGui::ColorConvertHSVtoRGB(i / 6.f, .72f, .95f, r0, g0, b0);
+            ImGui::ColorConvertHSVtoRGB((i + 1) / 6.f, .72f, .95f, r1, g1, b1);
+            dl->AddRectFilledMultiColor({left + (right - left) * i / 6.f, y - size(2)},
+                {left + (right - left) * (i + 1) / 6.f, y + size(2)},
+                IM_COL32((int)(r0 * 255.f), (int)(g0 * 255.f), (int)(b0 * 255.f), 255),
+                IM_COL32((int)(r1 * 255.f), (int)(g1 * 255.f), (int)(b1 * 255.f), 255),
+                IM_COL32((int)(r1 * 255.f), (int)(g1 * 255.f), (int)(b1 * 255.f), 255),
+                IM_COL32((int)(r0 * 255.f), (int)(g0 * 255.f), (int)(b0 * 255.f), 255));
+        }
+        const float knob = left + *hue * (right - left);
+        dl->AddCircleFilled({knob, y}, size(5), IM_COL32_WHITE);
+    }
+    ImGui::PopID();
+    return changed;
 }
 
 inline bool Combo(const char* label, int* v, const char* const names[], int n)

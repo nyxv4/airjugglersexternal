@@ -1,6 +1,8 @@
 #pragma once
 #include "ui_widgets.h"
+#include "settings.h"
 #include <cmath>
+#include <limits>
 
 namespace nyx::minui
 {
@@ -31,17 +33,47 @@ struct Panel
 
 struct Layout
 {
-    Panel dock{{11, 93}, 280};
+    Panel dock{{11, 93}, 272};
     Panel panels[7] = {
-        {{237, 88}, 360}, {{1131, 95}, 560}, {{908, 95}, 560}, {{460, 93}, 480},
-        {{684, 93}, 320}, {{461, 611}, 80}, {{685, 455}, 240}
+        {{237, 88}, 306}, {{1131, 95}, 748}, {{908, 95}, 476}, {{460, 93}, 408},
+        {{684, 93}, 272}, {{461, 611}, 68}, {{685, 455}, 238}
     };
+    unsigned applied = std::numeric_limits<unsigned>::max();
 };
 
 inline Layout& layout()
 {
     static Layout state;
     return state;
+}
+
+inline void Sync(Settings& cfg)
+{
+    Layout& s = layout();
+    if (s.applied != cfg.minLayoutRevision)
+    {
+        s.dock.origin = { cfg.minPanelPos[0][0], cfg.minPanelPos[0][1] };
+        for (int i = 0; i < 7; ++i)
+        {
+            s.panels[i].origin = { cfg.minPanelPos[i + 1][0], cfg.minPanelPos[i + 1][1] };
+            s.panels[i].shown = (cfg.minPanelFlags[i + 1] & 1) != 0;
+            s.panels[i].folded = (cfg.minPanelFlags[i + 1] & 2) != 0;
+            s.panels[i].moved = (cfg.minPanelFlags[i + 1] & 4) != 0;
+        }
+        s.dock.moved = (cfg.minPanelFlags[0] & 4) != 0;
+        s.applied = cfg.minLayoutRevision;
+    }
+    cfg.minPanelPos[0][0] = s.dock.origin.x;
+    cfg.minPanelPos[0][1] = s.dock.origin.y;
+    cfg.minPanelFlags[0] = static_cast<unsigned char>(s.dock.moved ? 4 : 0);
+    for (int i = 0; i < 7; ++i)
+    {
+        cfg.minPanelPos[i + 1][0] = s.panels[i].origin.x;
+        cfg.minPanelPos[i + 1][1] = s.panels[i].origin.y;
+        cfg.minPanelFlags[i + 1] = static_cast<unsigned char>(
+            (s.panels[i].shown ? 1 : 0) | (s.panels[i].folded ? 2 : 0) |
+            (s.panels[i].moved ? 4 : 0));
+    }
 }
 
 // Local paths keep the 14px symbols crisp without an icon font.
@@ -171,29 +203,34 @@ inline bool drag(Panel& panel, ImVec2 size, float s)
 inline void dock(float s, float opacity)
 {
     Layout& state = layout();
-    const ImVec2 size{std::round(220*s),std::round(329*s)};
+    const ImVec2 size{std::round(190*s),std::round(276*s)};
     begin("##min_dock",position(state.dock.origin,size,s),size,s,opacity);
     const ImVec2 p = ImGui::GetWindowPos();
     const float mid = p.y+19*s;
-    drag(state.dock, {size.x-36*s,37*s}, s);
-    label({p.x+11*s,mid+s},"Nyx - External",17*s,IM_COL32_WHITE);
+    drag(state.dock, {size.x-28*s,34*s}, s);
+    label({p.x+11*s,mid+s},"NYX",17*s,IM_COL32_WHITE);
     ImGui::SameLine();
-    if (ImGui::InvisibleButton("##gear",{36*s,37*s}))
+    if (ImGui::InvisibleButton("##gear",{28*s,34*s}))
     {
         Panel& settings = state.panels[index(Category::Settings)];
         settings.shown = !settings.shown || settings.folded;
         settings.folded = false;
     }
-    if (ImGui::IsItemClicked(ImGuiMouseButton_Right)) state = Layout{};
+    if (ImGui::IsItemClicked(ImGuiMouseButton_Right))
+    {
+        const unsigned applied = state.applied;
+        state = Layout{};
+        state.applied = applied;
+    }
     ImGui::SetItemTooltip("Settings\nRight-click to reset the layout");
-    icon(Category::Settings,{p.x+202*s,mid},s,
+    icon(Category::Settings,{p.x+172*s,mid},s,
         ImGui::GetColorU32(ImGui::IsItemHovered() ? IM_COL32_WHITE : IM_COL32(106,110,126,255)));
     for (int i=0; i<IM_ARRAYSIZE(names); ++i)
     {
         Panel& panel = state.panels[i];
-        const ImVec2 top{p.x,p.y+(37+40*i)*s};
+        const ImVec2 top{p.x,p.y+(34+34*i)*s};
         ImGui::SetCursorScreenPos(top);
-        if (ImGui::InvisibleButton(names[i],{size.x,40*s}))
+        if (ImGui::InvisibleButton(names[i],{size.x,34*s}))
         {
             panel.shown = !panel.shown || panel.folded;
             panel.folded = false;
@@ -201,20 +238,20 @@ inline void dock(float s, float opacity)
         const bool lit = panel.shown || NyxSearchActive();
         const bool hover = ImGui::IsItemHovered();
         auto* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(top,{top.x+size.x,top.y+40*s},
+        dl->AddRectFilled(top,{top.x+size.x,top.y+34*s},
             ImGui::GetColorU32(IM_COL32(255,255,255,hover ? 22 : lit ? 6 : 0)));
-        const float y=top.y+20*s;
+        const float y=top.y+17*s;
         icon(static_cast<Category>(i), {p.x+20*s,y},s,
              ImGui::GetColorU32(lit ? IM_COL32(94,132,255,255) : IM_COL32(108,113,129,255)));
         label({p.x+40*s,y},names[i],14*s, lit || hover ? IM_COL32_WHITE : IM_COL32(163,168,188,255));
-        chevron({p.x+208*s,y},s,true,true);
+        chevron({p.x+174*s,y},s,true,true);
     }
     ImGui::End();
 }
 
 inline bool search(float s, float opacity)
 {
-    const ImVec2 size{std::round(220*s),std::round(37*s)};
+    const ImVec2 size{std::round(190*s),std::round(34*s)};
     begin("##min_search", {std::round((ImGui::GetIO().DisplaySize.x-size.x)/2),std::round(42*s)},
           size,s,opacity);
     const ImVec2 p = ImGui::GetWindowPos();
@@ -242,7 +279,7 @@ inline bool search(float s, float opacity)
     ImGui::SetItemTooltip(NyxSearchActive() ? "Clear search" : "Search  (Ctrl+F)");
     auto* d=ImGui::GetWindowDrawList();
     const auto col=ImGui::GetColorU32(ImGui::IsItemHovered() ? IM_COL32_WHITE : IM_COL32(116,120,138,255));
-    const ImVec2 c{p.x+203*s,p.y+17*s};
+    const ImVec2 c{p.x+173*s,p.y+17*s};
     if (NyxSearchActive())
     {
         d->AddLine({c.x-4*s,c.y-4*s},{c.x+4*s,c.y+4*s},col,1.4f*s);
@@ -309,7 +346,7 @@ inline void column(Category cat, float s, float opacity, bool resetScroll, void 
             {
                 // Reserve only the visible lower panel, even if its content is very tall.
                 const float room = std::min(601.f,screen-below.origin.y-5.f);
-                const float lower = expanded(below) ? std::min(room,41.f+below.content) : 37.f;
+                const float lower = expanded(below) ? std::min(room,38.f+below.content) : 34.f;
                 cap = std::min(cap,screen-origin.y-6.f-lower);
             }
         }
@@ -319,14 +356,14 @@ inline void column(Category cat, float s, float opacity, bool resetScroll, void 
             if (!above.moved && visible(above) && expanded(above))
             {
                 const float gap = cat == Category::Inventory ? -3.f : 1.f; // overlap lower padding only
-                origin.y = std::max(origin.y,above.origin.y+std::min(601.f,41.f+above.content)+gap);
+                origin.y = std::max(origin.y,above.origin.y+std::min(601.f,38.f+above.content)+gap);
             }
         }
         cap = std::max(100.f,std::min(cap, screen-p.origin.y-5.f));
     }
-    const float header = std::round(37*s);
-    const float bodyH = expanded(p) ? std::max(1.f,std::round(std::min(p.content,cap-41.f)*s)) : 0.f;
-    const ImVec2 size{std::round(220*s),header+bodyH+(bodyH ? std::round(4*s) : 0.f)};
+    const float header = std::round(34*s);
+    const float bodyH = expanded(p) ? std::max(1.f,std::round(std::min(p.content,cap-38.f)*s)) : 0.f;
+    const ImVec2 size{std::round(190*s),header+bodyH+(bodyH ? std::round(4*s) : 0.f)};
     char id[48];
     std::snprintf(id,sizeof(id),"##min_%s",names[index(cat)]);
     begin(id,position(origin,size,s),size,s,opacity);
@@ -336,7 +373,7 @@ inline void column(Category cat, float s, float opacity, bool resetScroll, void 
     const ImU32 fg = ImGui::IsItemHovered() ? IM_COL32_WHITE : IM_COL32(205,210,229,255);
     icon(cat,{pos.x+19*s,mid},s,ImGui::GetColorU32(fg));
     label({pos.x+33*s,mid},names[index(cat)],13*s,fg);
-    chevron({pos.x+204*s,mid},s,false,expanded(p));
+    chevron({pos.x+174*s,mid},s,false,expanded(p));
     if (bodyH > 0) body(p,cat,{size.x,bodyH},s,resetScroll,draw);
     ImGui::End();
 }

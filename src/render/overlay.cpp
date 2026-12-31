@@ -6340,6 +6340,35 @@ static void DrawMenu(const NyxPalette& p)
 }
 
 // ------------------------------------------------------------- dx11 host --
+static void ReleaseDeviceResources()
+{
+    if (g_overlay.rtv) { g_overlay.rtv->Release(); g_overlay.rtv = nullptr; }
+    if (g_overlay.swapChain) { g_overlay.swapChain->Release(); g_overlay.swapChain = nullptr; }
+    if (g_overlay.ctx) { g_overlay.ctx->Release(); g_overlay.ctx = nullptr; }
+    if (g_overlay.device) { g_overlay.device->Release(); g_overlay.device = nullptr; }
+}
+
+static bool RecreateBackBuffer()
+{
+    if (!g_overlay.device || !g_overlay.swapChain) return false;
+    if (g_overlay.rtv) { g_overlay.rtv->Release(); g_overlay.rtv = nullptr; }
+    ID3D11Texture2D* back = nullptr;
+    HRESULT hr = g_overlay.swapChain->GetBuffer(0, IID_PPV_ARGS(&back));
+    if (FAILED(hr) || !back)
+    {
+        Log("[nyx] swapchain backbuffer failed hr=0x%lx", (unsigned long)hr);
+        return false;
+    }
+    hr = g_overlay.device->CreateRenderTargetView(back, nullptr, &g_overlay.rtv);
+    back->Release();
+    if (FAILED(hr) || !g_overlay.rtv)
+    {
+        Log("[nyx] render target create failed hr=0x%lx", (unsigned long)hr);
+        return false;
+    }
+    return true;
+}
+
 static LRESULT WINAPI WndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
 {
     if (ImGui_ImplWin32_WndProcHandler(h, msg, w, l)) return true;
@@ -6347,13 +6376,17 @@ static LRESULT WINAPI WndProc(HWND h, UINT msg, WPARAM w, LPARAM l)
     {
     case WM_DESTROY: g_running = false; PostQuitMessage(0); return 0;
     case WM_SIZE:
-        if (g_overlay.device && msg != SIZE_MINIMIZED && w != SIZE_MINIMIZED)
+        if (g_overlay.device && g_overlay.swapChain && w != SIZE_MINIMIZED && LOWORD(l) && HIWORD(l))
         {
+            g_width = LOWORD(l);
+            g_height = HIWORD(l);
             if (g_overlay.rtv) { g_overlay.rtv->Release(); g_overlay.rtv = nullptr; }
-            g_overlay.swapChain->ResizeBuffers(0, LOWORD(l), HIWORD(l), DXGI_FORMAT_UNKNOWN, 0);
-            ID3D11Texture2D* back = nullptr;
-            g_overlay.swapChain->GetBuffer(0, IID_PPV_ARGS(&back));
-            if (back) { g_overlay.device->CreateRenderTargetView(back, nullptr, &g_overlay.rtv); back->Release(); }
+            HRESULT hr = g_overlay.swapChain->ResizeBuffers(0, g_width, g_height, DXGI_FORMAT_UNKNOWN, 0);
+            if (FAILED(hr) || !RecreateBackBuffer())
+            {
+                Log("[nyx] resize failed hr=0x%lx size=%ux%u", (unsigned long)hr, g_width, g_height);
+                g_running = false;
+            }
         }
         return 0;
     }
@@ -6371,7 +6404,11 @@ bool Overlay::Create(HINSTANCE inst)
     wc.hInstance = inst;
     wc.lpszClassName = L"NYXOverlay";
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
-    RegisterClassExW(&wc);
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
+    {
+        Log("[nyx] window class registration failed err=%lu", GetLastError());
+        return false;
+    }
 
     hwnd = CreateWindowExW(
         WS_EX_LAYERED | nyx::ui::passiveStyles | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
@@ -6399,12 +6436,21 @@ bool Overlay::Create(HINSTANCE inst)
     const D3D_FEATURE_LEVEL levels[] = { D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0 };
     HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0,
         levels, 2, D3D11_SDK_VERSION, &sd, &swapChain, &device, &fl, &ctx);
-    if (FAILED(hr)) return false;
-
-    ID3D11Texture2D* back = nullptr;
-    swapChain->GetBuffer(0, IID_PPV_ARGS(&back));
-    device->CreateRenderTargetView(back, nullptr, &rtv);
-    back->Release();
+    if (FAILED(hr))
+    {
+        Log("[nyx] d3d11 device/swapchain failed hr=0x%lx", (unsigned long)hr);
+        DestroyWindow(hwnd);
+        hwnd = nullptr;
+        ReleaseDeviceResources();
+        return false;
+    }
+    if (!RecreateBackBuffer())
+    {
+        DestroyWindow(hwnd);
+        hwnd = nullptr;
+        ReleaseDeviceResources();
+        return false;
+    }
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
@@ -6418,8 +6464,25 @@ bool Overlay::Create(HINSTANCE inst)
         io0.Fonts->Build();
     }
     ApplyNyxTheme(CurrentPalette());
-    ImGui_ImplWin32_Init(hwnd);
-    ImGui_ImplDX11_Init(device, ctx);
+    if (!ImGui_ImplWin32_Init(hwnd))
+    {
+        Log("[nyx] imgui win32 init failed");
+        ImGui::DestroyContext();
+        DestroyWindow(hwnd);
+        hwnd = nullptr;
+        ReleaseDeviceResources();
+        return false;
+    }
+    if (!ImGui_ImplDX11_Init(device, ctx))
+    {
+        Log("[nyx] imgui dx11 init failed");
+        ImGui_ImplWin32_Shutdown();
+        ImGui::DestroyContext();
+        DestroyWindow(hwnd);
+        hwnd = nullptr;
+        ReleaseDeviceResources();
+        return false;
+    }
     return true;
 }
 
@@ -6875,11 +6938,23 @@ void Overlay::Run()
         }
 
         ImGui::Render();
+        if (!ctx || !rtv || !swapChain)
+        {
+            Log("[nyx] render skipped: missing dx11 resource");
+            Sleep(50);
+            continue;
+        }
         const float clear[4] = { 0.f, 0.f, 0.f, 0.f };
         ctx->OMSetRenderTargets(1, &rtv, nullptr);
         ctx->ClearRenderTargetView(rtv, clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
         HRESULT phr = swapChain->Present(g_cfg.vsync ? 1 : 0, 0);
+        if (phr == DXGI_ERROR_DEVICE_REMOVED || phr == DXGI_ERROR_DEVICE_RESET)
+        {
+            Log("[nyx] d3d11 device lost hr=0x%lx", (unsigned long)phr);
+            g_running = false;
+            continue;
+        }
         static DWORD s_lastPhrLog = 0;
         if ((FAILED(phr) || !ImGui::GetDrawData() || ImGui::GetDrawData()->TotalVtxCount == 0) &&
             GetTickCount() - s_lastPhrLog > 2000)
@@ -6917,10 +6992,7 @@ void Overlay::Shutdown()
 {
     ImGui_ImplDX11_Shutdown();
     ImGui_ImplWin32_Shutdown();
-    ImGui::DestroyContext();
-    if (rtv) rtv->Release();
-    if (swapChain) swapChain->Release();
-    if (ctx) ctx->Release();
-    if (device) device->Release();
-    if (hwnd) DestroyWindow(hwnd);
+    if (ImGui::GetCurrentContext()) ImGui::DestroyContext();
+    ReleaseDeviceResources();
+    if (hwnd) { DestroyWindow(hwnd); hwnd = nullptr; }
 }

@@ -4,6 +4,10 @@
 #include <cmath>
 #include <sstream>
 #include <unordered_map>
+#include <cstdlib>
+#include <climits>
+#include <limits>
+#include <iomanip>
 
 Settings g_cfg;
 
@@ -40,10 +44,29 @@ static std::unordered_map<std::string, std::string> read_kv(std::istream& f)
     return kv;
 }
 
-// safe parsers - stoi/stof throw on bad input and a single corrupt
-// config line was crashing the exe on startup (the "won't reopen" bug)
-static int toInt(const std::string& s, int def) { try { return std::stoi(s); } catch (...) { return def; } }
-static float toFloat(const std::string& s, float def) { try { return std::stof(s); } catch (...) { return def; } }
+// safe parsers reject trailing junk and non-finite values so a corrupt line
+// cannot apply a partial value as if it were valid
+static int toInt(const std::string& s, int def) {
+    char* end = nullptr;
+    const long v = std::strtol(s.c_str(), &end, 10);
+    if (end == s.c_str() || !end || *end != '\0' || v < INT_MIN || v > INT_MAX)
+        return def;
+    return static_cast<int>(v);
+}
+static float toFloat(const std::string& s, float def) {
+    char* end = nullptr;
+    const float v = std::strtof(s.c_str(), &end);
+    if (end == s.c_str() || !end || *end != '\0' || !std::isfinite(v))
+        return def;
+    return v;
+}
+static bool validStoredKey(const std::string& key) {
+    if (key.size() < 4 || key.size() > 80) return false;
+    return std::all_of(key.begin() + 3, key.end(), [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '_' || c == '-' || c == '.';
+    });
+}
 
 bool config::Load(const std::filesystem::path& path)
 {
@@ -479,7 +502,7 @@ bool config::Load(const std::filesystem::path& path)
     g_cfg.kaMaxAngle = bounded(get("ka_maxangle", "90"), 90.f, 1.f, 360.f);
     g_cfg.kaMaxTargets = clampi(toInt(get("ka_maxtargets", "10"), 10), 1, 10);
     g_cfg.kaCpsMin = bounded(get("ka_cpsmin", "12"), 12.f, 1.f, 20.f);
-    g_cfg.kaCpsMax = std::max(g_cfg.kaCpsMin, bounded(get("ka_cpsmax", "12"), 12.f, 1.f, 20.f));
+    g_cfg.kaCpsMax = (std::max)(g_cfg.kaCpsMin, bounded(get("ka_cpsmax", "12"), 12.f, 1.f, 20.f));
     g_cfg.kaRequireMouse = get("ka_requiremouse", "0") == "1";
     g_cfg.kaFaceTarget = get("ka_facetarget", "0") == "1";
     g_cfg.cvVelOn = get("cv_vel_on", "0") == "1";
@@ -584,7 +607,7 @@ bool config::Load(const std::filesystem::path& path)
     g_cfg.hitboxCvZ = toFloat(get("hitbox_cv_z", "1"), 1.f);
     g_cfg.mxHideConsole = get("mx_hideconsole", "0") == "1";
     g_cfg.mxInfoBar = get("mx_infobar", "0") == "1";
-    g_cfg.mxOverlayFps = std::atoi(get("mx_overlayfps", "144").c_str());
+    g_cfg.mxOverlayFps = toInt(get("mx_overlayfps", "144"), 144);
     if (g_cfg.mxOverlayFps < 30) g_cfg.mxOverlayFps = 30;
     if (g_cfg.mxOverlayFps > 500) g_cfg.mxOverlayFps = 500;
     g_cfg.mxMenuRefresh = get("mx_menurefresh", "1") == "1";
@@ -601,12 +624,12 @@ bool config::Load(const std::filesystem::path& path)
     g_cfg.mxFling = get("mx_fling", "0") == "1";
     g_cfg.mxFlingPower = toFloat(get("mx_flingpower", "150"), 150.f);
     g_cfg.mxFreecam = get("mx_freecam", "0") == "1";
-    g_cfg.mxFreecamKey = std::atoi(get("mx_freecamkey", "0").c_str());
-    g_cfg.mxFreecamMode = std::atoi(get("mx_freecammode", "0").c_str());
+    g_cfg.mxFreecamKey = clampi(toInt(get("mx_freecamkey", "0"), 0), 0, 255);
+    g_cfg.mxFreecamMode = clampi(toInt(get("mx_freecammode", "0"), 0), 0, 2);
     g_cfg.mxFreecamSpeed = toFloat(get("mx_freecamspeed", "60"), 60.f);
     g_cfg.mxHeadless = get("mx_headless", "0") == "1";
     g_cfg.mxAutoCollect = get("mx_autocollect", "0") == "1";
-    g_cfg.mxSpectate = std::atoi(get("mx_spectate", "-1").c_str());
+    g_cfg.mxSpectate = (std::max)(-1, toInt(get("mx_spectate", "-1"), -1));
     g_cfg.mxNoFog = get("mx_nofog", "0") == "1";
     g_cfg.mxBrightnessOn = get("mx_bright_on", "0") == "1";
     g_cfg.mxBrightness = toFloat(get("mx_bright", "1"), 1.f);
@@ -618,6 +641,50 @@ bool config::Load(const std::filesystem::path& path)
     g_cfg.mxVmUp = toFloat(get("mx_vm_up", "0"), 0.f);
     g_cfg.mxHybrid = get("mx_hybrid", "0") == "1";
     g_cfg.mxHybridWrites = get("mx_hybrid_writes", "0") == "1";
+
+    g_cfg.uiPreviewOn.clear();
+    g_cfg.uiPreviewFloats.clear();
+    g_cfg.uiPreviewInts.clear();
+    for (const auto& item : kv)
+    {
+        const std::string& k = item.first;
+        const std::string& v = item.second;
+        if (!validStoredKey(k)) continue;
+        if (k.rfind("pe_", 0) == 0)
+        {
+            if (v == "0" || v == "1") g_cfg.uiPreviewOn[k.substr(3)] = v == "1";
+        }
+        else if (k.rfind("pf_", 0) == 0)
+        {
+            const float f = toFloat(v, std::numeric_limits<float>::quiet_NaN());
+            if (std::isfinite(f) && std::fabs(f) <= 1000000.f)
+                g_cfg.uiPreviewFloats[k.substr(3)] = f;
+        }
+        else if (k.rfind("pi_", 0) == 0)
+        {
+            const int i = toInt(v, INT_MIN);
+            if (i != INT_MIN && i >= -1000000 && i <= 1000000)
+                g_cfg.uiPreviewInts[k.substr(3)] = i;
+        }
+    }
+    for (int i = 0; i < 8; ++i)
+    {
+        const std::string key = "min_panel_" + std::to_string(i);
+        auto it = kv.find(key);
+        if (it == kv.end()) continue;
+        std::istringstream in(it->second);
+        float x = 0.f, y = 0.f;
+        int flags = 0;
+        if (!(in >> x >> y >> flags) || !in.eof() ||
+            !std::isfinite(x) || !std::isfinite(y) ||
+            x < -2000.f || x > 6000.f || y < -2000.f || y > 6000.f ||
+            flags < 0 || flags > 7)
+            continue;
+        g_cfg.minPanelPos[i][0] = x;
+        g_cfg.minPanelPos[i][1] = y;
+        g_cfg.minPanelFlags[i] = static_cast<unsigned char>(flags);
+    }
+    ++g_cfg.minLayoutRevision;
     return true;
 }
 
@@ -626,8 +693,11 @@ bool config::Save(const std::filesystem::path& path)
     std::error_code ec;
     if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), ec);
     if (ec) return false;
-    std::ofstream f(path, std::ios::trunc);
+    std::filesystem::path tmp = path;
+    tmp += L".tmp";
+    std::ofstream f(tmp, std::ios::trunc);
     if (!f) return false;
+    f << std::setprecision(9);
     f << "esp_box=" << g_cfg.espBox << "\n";
     f << "esp_name=" << g_cfg.espName << "\n";
     f << "esp_distance=" << g_cfg.espDistance << "\n";
@@ -1019,6 +1089,26 @@ bool config::Save(const std::filesystem::path& path)
     f << "mx_vm_up=" << g_cfg.mxVmUp << "\n";
     f << "mx_hybrid=" << g_cfg.mxHybrid << "\n";
     f << "mx_hybrid_writes=" << g_cfg.mxHybridWrites << "\n";
+    for (const auto& item : g_cfg.uiPreviewOn)
+        if (validStoredKey("pe_" + item.first)) f << "pe_" << item.first << "=" << item.second << "\n";
+    for (const auto& item : g_cfg.uiPreviewFloats)
+        if (validStoredKey("pf_" + item.first) && std::isfinite(item.second))
+            f << "pf_" << item.first << "=" << item.second << "\n";
+    for (const auto& item : g_cfg.uiPreviewInts)
+        if (validStoredKey("pi_" + item.first)) f << "pi_" << item.first << "=" << item.second << "\n";
+    for (int i = 0; i < 8; ++i)
+        f << "min_panel_" << i << "=" << g_cfg.minPanelPos[i][0] << " "
+          << g_cfg.minPanelPos[i][1] << " " << static_cast<int>(g_cfg.minPanelFlags[i]) << "\n";
     f.close();
-    return f.good();
+    if (!f.good())
+    {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+    {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
 }

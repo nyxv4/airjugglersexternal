@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include <cstdint>
+#include <map>
 #include "ui_preferences.h"
 
 struct Settings
@@ -341,6 +342,15 @@ struct Settings
     bool espCrops = true;
     bool espGenerators = true;
     bool uiUncap = false;
+    std::map<std::string, bool> uiPreviewOn;
+    std::map<std::string, float> uiPreviewFloats;
+    std::map<std::string, int> uiPreviewInts;
+    float minPanelPos[8][2] = {
+        { 11.f, 93.f }, { 237.f, 88.f }, { 1131.f, 95.f }, { 908.f, 95.f },
+        { 460.f, 93.f }, { 684.f, 93.f }, { 461.f, 611.f }, { 685.f, 455.f }
+    };
+    unsigned char minPanelFlags[8] = { 0, 1, 1, 1, 1, 1, 1, 1 };
+    unsigned minLayoutRevision = 0;
 
     // overlay/app (minexe Settings tab) - streamproof already exists as g_cfg.streamproof
     bool  mxHideConsole = false;   // hide our console window (reset each launch)

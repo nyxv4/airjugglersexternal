@@ -309,10 +309,10 @@ inline bool NyxModuleRow(const char* label, bool* on, const NyxPalette& p,
     const bool disabled = (g.CurrentItemFlags & ImGuiItemFlags_Disabled) != 0;
 
     ImGuiStorage* st = ImGui::GetStateStorage();
-    int* expF = st->GetIntRef(id + 7, o.defaultExpanded ? 1 : 0);
-    int* bindF = o.bindKey ? st->GetIntRef(id + 8, 0) : nullptr;
-    bool expanded = *expF != 0;
-    bool bindShown = bindF && *bindF != 0;
+    const ImGuiID expId = id + 7;
+    const ImGuiID bindId = id + 8;
+    bool expanded = st->GetInt(expId, o.defaultExpanded ? 1 : 0) != 0;
+    bool bindShown = o.bindKey && st->GetInt(bindId, 0) != 0;
     const bool showChip = o.bindKey && (*o.bindKey != 0 || bindShown);
 
     ImVec2 pos = ImGui::GetCursorScreenPos();
@@ -323,12 +323,19 @@ inline bool NyxModuleRow(const char* label, bool* on, const NyxPalette& p,
     std::snprintf(btnId, sizeof(btnId), "##mod_%s", label);
     ImGui::InvisibleButton(btnId, { avail - gripW, rowH });
     bool hov = ImGui::IsItemHovered();
-    if (bindF && ImGui::IsItemClicked(ImGuiMouseButton_Right))
-    { *bindF = !*bindF; bindShown = *bindF != 0; }
+    if (o.bindKey && ImGui::IsItemClicked(ImGuiMouseButton_Right))
+    {
+        bindShown = !bindShown;
+        st->SetInt(bindId, bindShown ? 1 : 0);
+    }
     if (ImGui::IsItemClicked(ImGuiMouseButton_Left))
     {
         if (on) { *on = !*on; if (o.changed) *o.changed = true; }
-        else if (o.expandable) { *expF = !*expF; expanded = *expF != 0; }
+        else if (o.expandable)
+        {
+            expanded = !expanded;
+            st->SetInt(expId, expanded ? 1 : 0);
+        }
     }
     ImVec2 post = ImGui::GetCursorScreenPos();
     if (o.expandable)
@@ -337,7 +344,10 @@ inline bool NyxModuleRow(const char* label, bool* on, const NyxPalette& p,
         char eid[160];
         std::snprintf(eid, sizeof(eid), "##mgrip_%s", label);
         if (ImGui::InvisibleButton(eid, { gripW, rowH }))
-        { *expF = !*expF; expanded = *expF != 0; }
+        {
+            expanded = !expanded;
+            st->SetInt(expId, expanded ? 1 : 0);
+        }
         if (ImGui::IsItemHovered()) hov = true;
         ImGui::SetCursorScreenPos(post);
     }
