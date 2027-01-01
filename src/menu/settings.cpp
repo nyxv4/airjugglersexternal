@@ -507,6 +507,9 @@ bool config::Load(const std::filesystem::path& path)
     g_cfg.kaFaceTarget = get("ka_facetarget", "0") == "1";
     g_cfg.kaHitreg = get("ka_hitreg", "0") == "1";
     g_cfg.kaHitPeriodMs = bounded(get("ka_hitperiod", "296"), 296.f, 270.f, 400.f);
+    g_cfg.kaBlink = get("ka_blink", "1") == "1";
+    g_cfg.kaBlinkStep = bounded(get("ka_blinkstep", "2"), 2.f, 0.5f, 4.f);
+    g_cfg.kaBlinkMs = bounded(get("ka_blinkms", "60"), 60.f, 30.f, 150.f);
     g_cfg.cvVelOn = get("cv_vel_on", "0") == "1";
     g_cfg.cvVelH = toFloat(get("cv_vel_h", "0"), 0.f);
     if (g_cfg.cvVelH < 0.f) g_cfg.cvVelH = 0.f;
@@ -986,6 +989,9 @@ bool config::Save(const std::filesystem::path& path)
     f << "ka_facetarget=" << g_cfg.kaFaceTarget << "\n";
     f << "ka_hitreg=" << g_cfg.kaHitreg << "\n";
     f << "ka_hitperiod=" << g_cfg.kaHitPeriodMs << "\n";
+    f << "ka_blink=" << g_cfg.kaBlink << "\n";
+    f << "ka_blinkstep=" << g_cfg.kaBlinkStep << "\n";
+    f << "ka_blinkms=" << g_cfg.kaBlinkMs << "\n";
     f << "cv_vel_on=" << g_cfg.cvVelOn << "\n";
     f << "cv_vel_h=" << g_cfg.cvVelH << "\n";
     f << "cv_vel_v=" << g_cfg.cvVelV << "\n";

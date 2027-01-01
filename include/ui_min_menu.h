@@ -136,6 +136,12 @@ inline void KillAura()
     Switch("Face target", &c.kaFaceTarget);
     Switch("Hitreg pacing", &c.kaHitreg);
     if (c.kaHitreg) Slider("Hit period", &c.kaHitPeriodMs, 270.f, 400.f, "%.0f ms");
+    Switch("Swing blink", &c.kaBlink);
+    if (c.kaBlink)
+    {
+        Slider("Blink step", &c.kaBlinkStep, 0.5f, 4.f, "%.1f st");
+        Slider("Blink hold", &c.kaBlinkMs, 30.f, 150.f, "%.0f ms");
+    }
     if (Slider("CPS min", &c.kaCpsMin, 1, 20)) c.kaCpsMax = std::max(c.kaCpsMin, c.kaCpsMax);
     if (Slider("CPS max", &c.kaCpsMax, 1, 20)) c.kaCpsMin = std::min(c.kaCpsMin, c.kaCpsMax);
     Note("Zero swing range uses attack range. Zero attack delay uses CPS. High hitreg requires a fresh target sample.");

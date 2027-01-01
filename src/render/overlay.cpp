@@ -2650,6 +2650,48 @@ static nyx::ka::Clicks g_kaStats;
 static nyx::ka::Activation g_kaBind;
 static uint64_t g_collectedAt = 0;
 
+// 'blink' reach assist: nudge the local root a couple studs toward the
+// target around each scheduled swing, then restore. The client owns its
+// character position, so the write replicates and the server-side reach
+// check sees us inside range. It cannot bypass the swing timer - it only
+// raises how often edge-of-range swings actually land.
+static uintptr_t g_blinkPrim = 0;
+static Vec3 g_blinkOrig{}, g_blinkFwd{};
+static uint64_t g_blinkUntil = 0;
+
+static void BlinkToward(const Vec3& target, uint64_t now, float holdMs)
+{
+    uintptr_t prim = LocalHrpPrimitive();
+    if (!PrimSane(prim)) return;
+    Vec3 pos = g_mem.Read<Vec3>(prim + OFF("Primitive", "Position"));
+    if (g_blinkPrim != prim) { g_blinkPrim = prim; g_blinkOrig = pos; }
+    Vec3 d{ target.x - pos.x, 0.f, target.z - pos.z };
+    float dist = sqrtf(d.x * d.x + d.z * d.z);
+    if (dist > 12.f)
+    {
+        float step = (std::min)(g_cfg.kaBlinkStep, dist - 12.f);
+        g_blinkFwd = { pos.x + d.x / dist * step, pos.y, pos.z + d.z / dist * step };
+    }
+    else g_blinkFwd = pos;
+    g_blinkUntil = now + (uint64_t)holdMs;
+}
+
+static void BlinkTick(uint64_t now)
+{
+    if (!g_blinkPrim) return;
+    if (now < g_blinkUntil)
+    {
+        // the client rewrites position every physics frame - hold the step
+        // for the window so the write is what the server sees at swing time
+        if (g_mem.IsAttached())
+            g_mem.Write<Vec3>(g_blinkPrim + OFF("Primitive", "Position"), g_blinkFwd);
+        return;
+    }
+    if (g_mem.IsAttached() && PrimSane(g_blinkPrim))
+        g_mem.Write<Vec3>(g_blinkPrim + OFF("Primitive", "Position"), g_blinkOrig);
+    g_blinkPrim = 0;
+}
+
 static void RunKillaura()
 {
     using namespace nyx::ka;
@@ -2774,7 +2816,14 @@ static void RunKillaura()
     {
         g_kaWhy = "Waiting for fresh positions"; return;
     }
-    if (now < g_kaStats.next) { g_kaWhy = "Waiting for next swing"; return; }
+    if (now < g_kaStats.next)
+    {
+        // step toward the target just before the click so the replicated
+        // position is inside reach when the swing remote is processed
+        if (g_cfg.kaBlink && (float)g_kaStats.next - (float)now <= g_cfg.kaBlinkMs)
+            BlinkToward(target.rootWorld, now, g_cfg.kaBlinkMs);
+        g_kaWhy = "Waiting for next swing"; return;
+    }
     if (g_cfg.kaRateLimit && g_kaStats.capped(g_cfg.kaClicksPerTen))
     {
         g_kaWhy = "Ten-second click limit"; return;
@@ -2790,6 +2839,7 @@ static void RunKillaura()
         g_kaWhy = "Air hit chance skipped swing"; return;
     }
     const bool sent = mouse_click();
+    if (sent && g_cfg.kaBlink) g_blinkUntil = now + (uint64_t)g_cfg.kaBlinkMs;
     g_kaStats.record(now, sent);
     g_kaWhy = sent ? "Click sent" : "Mouse input failed";
     static uint64_t lastLog = 0;
@@ -5050,6 +5100,12 @@ static void CatBlatant(const NyxPalette& p)
         NyxOptToggle("Hitreg pacing", &g_cfg.kaHitreg, p);
         if (g_cfg.kaHitreg)
             NyxSliderFloat("Hit period##ka", &g_cfg.kaHitPeriodMs, 270.f, 400.f, "%.0f ms");
+        NyxOptToggle("Swing blink", &g_cfg.kaBlink, p);
+        if (g_cfg.kaBlink)
+        {
+            NyxSliderFloat("Blink step##ka", &g_cfg.kaBlinkStep, 0.5f, 4.f, "%.1f st");
+            NyxSliderFloat("Blink hold##ka", &g_cfg.kaBlinkMs, 30.f, 150.f, "%.0f ms");
+        }
         NyxOptToggle("Limit to items", &g_cfg.kaLimitToItems, p);
         NyxOptToggle("Target NPCs", &g_cfg.kaTargetNpcs, p);
         NyxOptToggle("Team check", &g_cfg.killauraTeamCheck, p);
@@ -6806,6 +6862,7 @@ void Overlay::Run()
 
         if (g_mem.IsAttached()) TickHitboxBursts(false);
 
+        BlinkTick(GetTickCount64());
         g_kaStats.expire(GetTickCount64());
         if (!g_mem.IsAttached() || !g_cfg.killauraEnabled)
         {

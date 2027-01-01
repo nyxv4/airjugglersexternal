@@ -254,6 +254,9 @@ struct Settings
     bool  kaFaceTarget = false;   // rotate own root toward target[1]
     bool  kaHitreg = false;       // pace swings at the acceptance edge (lua SwordTiming)
     float kaHitPeriodMs = 296.f;  // ms between swings (lua SafeSpacing 295 / floor 292)
+    bool  kaBlink = true;         // step local root toward target around each swing
+    float kaBlinkStep = 2.f;      // studs per blink (0.5-4)
+    float kaBlinkMs = 60.f;       // hold window before restoring (30-150)
 
     // velocity / anti-knockback (bedwars Velocity: hooks applyKnockback
     // there - here it scales anomalous velocity by the same % values)
