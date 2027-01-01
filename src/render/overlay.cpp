@@ -2779,7 +2779,9 @@ static void RunKillaura()
     {
         g_kaWhy = "Ten-second click limit"; return;
     }
-    g_kaStats.schedule(now, CpsIntervalMs(g_cfg.kaCpsMin, g_cfg.kaCpsMax), g_cfg.kaAttackDelay);
+    const DWORD swingMs = g_cfg.kaHitreg ? (DWORD)g_cfg.kaHitPeriodMs
+                                         : CpsIntervalMs(g_cfg.kaCpsMin, g_cfg.kaCpsMax);
+    g_kaStats.schedule(now, swingMs, g_cfg.kaAttackDelay);
     // Roll once per scheduled swing. Re-rolling every render frame makes
     // the configured chance depend on FPS and interrupts tracking.
     if (g_cfg.kaAirHitChance < 100.f && std::abs(target.headVel.y) > 30.f &&
@@ -5045,6 +5047,9 @@ static void CatBlatant(const NyxPalette& p)
         NyxOptToggle("Require left mouse", &g_cfg.kaRequireMouse, p);
         NyxOptToggle("Auto aim", &g_cfg.killauraAutoAim, p);
         NyxOptToggle("Face target", &g_cfg.kaFaceTarget, p);
+        NyxOptToggle("Hitreg pacing", &g_cfg.kaHitreg, p);
+        if (g_cfg.kaHitreg)
+            NyxSliderFloat("Hit period##ka", &g_cfg.kaHitPeriodMs, 270.f, 400.f, "%.0f ms");
         NyxOptToggle("Limit to items", &g_cfg.kaLimitToItems, p);
         NyxOptToggle("Target NPCs", &g_cfg.kaTargetNpcs, p);
         NyxOptToggle("Team check", &g_cfg.killauraTeamCheck, p);

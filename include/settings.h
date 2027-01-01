@@ -252,6 +252,8 @@ struct Settings
     float kaCpsMax = 12.f;
     bool  kaRequireMouse = false; // Require mouse down
     bool  kaFaceTarget = false;   // rotate own root toward target[1]
+    bool  kaHitreg = false;       // pace swings at the acceptance edge (lua SwordTiming)
+    float kaHitPeriodMs = 296.f;  // ms between swings (lua SafeSpacing 295 / floor 292)
 
     // velocity / anti-knockback (bedwars Velocity: hooks applyKnockback
     // there - here it scales anomalous velocity by the same % values)

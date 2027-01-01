@@ -505,6 +505,8 @@ bool config::Load(const std::filesystem::path& path)
     g_cfg.kaCpsMax = (std::max)(g_cfg.kaCpsMin, bounded(get("ka_cpsmax", "12"), 12.f, 1.f, 20.f));
     g_cfg.kaRequireMouse = get("ka_requiremouse", "0") == "1";
     g_cfg.kaFaceTarget = get("ka_facetarget", "0") == "1";
+    g_cfg.kaHitreg = get("ka_hitreg", "0") == "1";
+    g_cfg.kaHitPeriodMs = bounded(get("ka_hitperiod", "296"), 296.f, 270.f, 400.f);
     g_cfg.cvVelOn = get("cv_vel_on", "0") == "1";
     g_cfg.cvVelH = toFloat(get("cv_vel_h", "0"), 0.f);
     if (g_cfg.cvVelH < 0.f) g_cfg.cvVelH = 0.f;
@@ -982,6 +984,8 @@ bool config::Save(const std::filesystem::path& path)
     f << "ka_cpsmax=" << g_cfg.kaCpsMax << "\n";
     f << "ka_requiremouse=" << g_cfg.kaRequireMouse << "\n";
     f << "ka_facetarget=" << g_cfg.kaFaceTarget << "\n";
+    f << "ka_hitreg=" << g_cfg.kaHitreg << "\n";
+    f << "ka_hitperiod=" << g_cfg.kaHitPeriodMs << "\n";
     f << "cv_vel_on=" << g_cfg.cvVelOn << "\n";
     f << "cv_vel_h=" << g_cfg.cvVelH << "\n";
     f << "cv_vel_v=" << g_cfg.cvVelV << "\n";
